@@ -67,6 +67,17 @@ pub enum UiEvent {
         game_id: GameId,
         error: String,
     },
+    WinecfgExited {
+        game_id: GameId,
+        prefix_dir: PathBuf,
+        code: Option<i32>,
+        log_file: PathBuf,
+    },
+    WinecfgFailed {
+        game_id: GameId,
+        prefix_dir: PathBuf,
+        error: String,
+    },
 }
 
 pub struct AppState {
@@ -82,6 +93,7 @@ pub struct AppState {
     pub active_task: Option<ActiveTask>,
     pub proton_downloading: bool,
     pub running_games: BTreeSet<GameId>,
+    pub running_winecfg_prefixes: BTreeSet<PathBuf>,
     pub task_handles: BTreeMap<GameId, Arc<DownloadControl>>,
 }
 
@@ -106,6 +118,7 @@ impl AppState {
             active_task: None,
             proton_downloading: false,
             running_games: BTreeSet::new(),
+            running_winecfg_prefixes: BTreeSet::new(),
             task_handles: BTreeMap::new(),
         }
     }

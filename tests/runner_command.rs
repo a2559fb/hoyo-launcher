@@ -1,7 +1,8 @@
 use hoyo_core::{
     AppConfig, CoreError, GameId, GameKind, GpuInfo, GpuVendor, LaunchRequest, LauncherPaths,
-    PrefixMode, Region, build_launch_spec,
+    PrefixMode, Region, WinecfgRequest, build_launch_spec, build_winecfg_spec, spawn_winecfg,
 };
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::tempdir;
 
@@ -107,4 +108,146 @@ fn shared_prefix_and_missing_game_error() {
         build_launch_spec(&req, &[]),
         Err(CoreError::GameNotInstalled(_))
     ));
+}
+
+#[test]
+fn winecfg_spec_uses_game_prefix_without_game_install() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let mut cfg = AppConfig::default_with_paths(&paths);
+    cfg.enable_gamemode = true;
+    cfg.prefix_mode = PrefixMode::PerGame;
+    let gs = cfg.game_settings_mut(GameKind::Genshin);
+    gs.use_umu_steam = true;
+    gs.extra_env
+        .insert("PROTON_ENABLE_WAYLAND".into(), "1".into());
+    gs.extra_env
+        .insert("PROTON_VERB".into(), "waitforexitandrun".into());
+    gs.extra_env.insert("UMU_USE_STEAM".into(), "1".into());
+
+    let prefix_dir = cfg.resolve_prefix_dir(GameKind::Genshin);
+    let log_file = paths.logs_dir.join("genshin-winecfg.log");
+    let req = WinecfgRequest {
+        game_id: GameId::new(GameKind::Genshin, Region::Cn),
+        prefix_dir: &prefix_dir,
+        proton_path: &PathBuf::from("/usr/share/steam/compatibilitytools.d/dwproton"),
+        config: &cfg,
+        umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
+        log_file: log_file.clone(),
+    };
+
+    let spec = build_winecfg_spec(&req).unwrap();
+    assert_eq!(spec.program, PathBuf::from("/usr/bin/umu-run"));
+    assert_eq!(spec.args, vec!["winecfg".to_string()]);
+    assert_eq!(spec.cwd, prefix_dir);
+    assert_eq!(spec.log_file, log_file);
+    assert!(!spec.using_gamemode);
+    assert!(!spec.using_discrete_gpu);
+    assert_eq!(
+        spec.env.get("WINEPREFIX").map(String::as_str),
+        Some(prefix_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        spec.env.get("PROTONPATH").map(String::as_str),
+        Some("/usr/share/steam/compatibilitytools.d/dwproton")
+    );
+    assert_eq!(
+        spec.env.get("GAMEID").map(String::as_str),
+        Some("umu-genshin")
+    );
+    assert_eq!(spec.env.get("STORE").map(String::as_str), Some("none"));
+    assert_eq!(
+        spec.env.get("PROTON_ENABLE_WAYLAND").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(spec.env.get("PROTON_VERB").map(String::as_str), Some("run"));
+    assert_eq!(spec.env.get("UMU_USE_STEAM").map(String::as_str), Some("0"));
+    assert!(!spec.env.contains_key("WINE_DISABLE_VULKAN_OPWR"));
+    assert!(!spec.env.contains_key("__NV_PRIME_RENDER_OFFLOAD"));
+    assert!(!spec.env.contains_key("DRI_PRIME"));
+}
+
+#[test]
+fn winecfg_spec_respects_shared_and_custom_prefix_override() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let mut cfg = AppConfig::default_with_paths(&paths);
+    cfg.prefix_mode = PrefixMode::Shared;
+
+    let shared_prefix = cfg.resolve_prefix_dir(GameKind::StarRail);
+    assert_eq!(shared_prefix, paths.default_prefixes_dir.join("shared"));
+
+    let shared_req = WinecfgRequest {
+        game_id: GameId::new(GameKind::StarRail, Region::Cn),
+        prefix_dir: &shared_prefix,
+        proton_path: &PathBuf::from("/opt/dwproton"),
+        config: &cfg,
+        umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
+        log_file: paths.logs_dir.join("starrail-winecfg.log"),
+    };
+    let shared_spec = build_winecfg_spec(&shared_req).unwrap();
+    assert_eq!(shared_spec.cwd, shared_prefix);
+    assert_eq!(
+        shared_spec.env.get("WINEPREFIX").map(String::as_str),
+        Some(shared_prefix.to_string_lossy().as_ref())
+    );
+
+    let custom_prefix = dir.path().join("custom-zzz-prefix");
+    cfg.game_settings_mut(GameKind::Zzz).prefix_override = Some(custom_prefix.clone());
+    let resolved_custom = cfg.resolve_prefix_dir(GameKind::Zzz);
+    assert_eq!(resolved_custom, custom_prefix);
+
+    let custom_req = WinecfgRequest {
+        game_id: GameId::new(GameKind::Zzz, Region::Global),
+        prefix_dir: &resolved_custom,
+        proton_path: &PathBuf::from("/opt/dwproton"),
+        config: &cfg,
+        umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
+        log_file: paths.logs_dir.join("zzz-winecfg.log"),
+    };
+    let custom_spec = build_winecfg_spec(&custom_req).unwrap();
+    assert_eq!(custom_spec.cwd, custom_prefix);
+    assert_eq!(
+        custom_spec.env.get("WINEPREFIX").map(String::as_str),
+        Some(custom_prefix.to_string_lossy().as_ref())
+    );
+}
+
+#[tokio::test]
+async fn spawn_winecfg_creates_prefix_and_captures_log() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let cfg = AppConfig::default_with_paths(&paths);
+    let prefix_dir = dir.path().join("new-prefix");
+    let log_file = paths.logs_dir.join("genshin-winecfg.log");
+
+    let fake_umu = dir.path().join("fake-umu-run");
+    std::fs::write(
+        &fake_umu,
+        "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$WINEPREFIX\" \"$PROTON_VERB\" \"$UMU_USE_STEAM\" \"$1\"\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_umu).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_umu, perms).unwrap();
+
+    assert!(!prefix_dir.exists());
+
+    let req = WinecfgRequest {
+        game_id: GameId::new(GameKind::Genshin, Region::Cn),
+        prefix_dir: &prefix_dir,
+        proton_path: &PathBuf::from("/opt/dwproton"),
+        config: &cfg,
+        umu_path: Some(fake_umu),
+        log_file: log_file.clone(),
+    };
+    let spec = build_winecfg_spec(&req).unwrap();
+    let mut tool = spawn_winecfg(&spec).unwrap();
+    let status = tool.wait().await.unwrap();
+
+    assert!(status.success());
+    assert!(prefix_dir.is_dir());
+    let log_content = std::fs::read_to_string(&log_file).unwrap();
+    let expected = format!("{}|run|0|winecfg\n", prefix_dir.display());
+    assert_eq!(log_content, expected);
 }

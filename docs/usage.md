@@ -11,6 +11,7 @@
 - 下载断点状态：`~/.local/share/hoyo-launcher/state`
 - 图片缓存：`~/.cache/hoyo-launcher/images`
 - 启动日志：`~/.local/state/hoyo-launcher/logs/<biz>.log`
+- winecfg 日志：`~/.local/state/hoyo-launcher/logs/<game>-winecfg.log`
 
 所有游戏目录和 Prefix 根目录都可以在「全局设置 → 常规与目录」中修改。
 
@@ -39,6 +40,16 @@
 ## 绝区零开启 DirectX 12
 
 在左侧选中绝区零后，主页面会直接显示「启用 DirectX 12 模式」开关。开启后会附加 `-use-d3d12` 启动参数，由 VKD3D-Proton 转译执行。
+
+## 打开 winecfg
+
+如需调整当前游戏的 Wine Prefix 设置（如 DPI 缩放、虚拟桌面、DLL 覆盖等），无需手动拼环境变量，可通过以下任一入口一键打开：
+
+1. 在游戏主页面「运行环境 → Wine Prefix」右侧点击「打开 winecfg」。
+2. 在 Hero 卡片右上角 `⋮` 菜单点击「打开 winecfg」。
+3. 在「当前游戏设置 → 启动参数与兼容覆盖 → Wine 配置 (winecfg)」点击「打开 winecfg」。
+
+启动器会统一通过 `umu-run` 与当前游戏解析出的 Proton 在对应的 `WINEPREFIX` 下打开 `winecfg`（未安装游戏本体也可提前初始化 Prefix），运行输出记录在 `<game>-winecfg.log`。
 
 ## 常见排障
 

@@ -30,6 +30,7 @@ pub struct GameViewCallbacks {
     pub on_import_dir: Rc<dyn Fn()>,
     pub on_switch_region: Rc<dyn Fn()>,
     pub on_open_game_settings: Rc<dyn Fn()>,
+    pub on_open_winecfg: Rc<dyn Fn()>,
     pub on_refresh_metadata: Rc<dyn Fn()>,
     pub on_toggle_dx12: Rc<dyn Fn(bool)>,
 }
@@ -59,6 +60,7 @@ pub struct GameView {
     dx12_suppress: Rc<Cell<bool>>,
     row_proton: adw::ActionRow,
     row_prefix: adw::ActionRow,
+    row_winecfg_btn: gtk::Button,
     row_gpu: adw::ActionRow,
     row_storage: adw::ActionRow,
     row_switch_btn: gtk::Button,
@@ -206,6 +208,7 @@ impl GameView {
         menu.append(Some("校验与修复文件"), Some("win.verify-repair"));
         menu.append(Some("导入已有游戏目录…"), Some("win.import-dir"));
         menu.append(Some("打开游戏目录"), Some("win.open-dir"));
+        menu.append(Some("打开 winecfg"), Some("win.open-winecfg"));
         menu.append(Some("查看启动日志"), Some("win.open-log"));
 
         let menu_btn = gtk::MenuButton::new();
@@ -294,6 +297,12 @@ impl GameView {
         runtime_group.set_title("运行环境");
         let row_proton = adw::ActionRow::builder().title("兼容层 (Proton)").build();
         let row_prefix = adw::ActionRow::builder().title("Wine Prefix").build();
+        let row_winecfg_btn = gtk::Button::with_label("打开 winecfg");
+        row_winecfg_btn.set_valign(gtk::Align::Center);
+        row_winecfg_btn.set_tooltip_text(Some("在当前游戏的 Wine Prefix 下打开 winecfg"));
+        let on_winecfg = cb.on_open_winecfg.clone();
+        row_winecfg_btn.connect_clicked(move |_| on_winecfg());
+        row_prefix.add_suffix(&row_winecfg_btn);
         let row_gpu = adw::ActionRow::builder().title("显卡与加速").build();
         runtime_group.add(&row_proton);
         runtime_group.add(&row_prefix);
@@ -377,6 +386,7 @@ impl GameView {
             dx12_suppress,
             row_proton,
             row_prefix,
+            row_winecfg_btn,
             row_gpu,
             row_storage,
             row_switch_btn,
@@ -560,6 +570,13 @@ impl GameView {
         };
         self.row_prefix
             .set_subtitle(&format!("{prefix_mode} · {}", prefix_dir.display()));
+        let winecfg_running = st.running_winecfg_prefixes.contains(&prefix_dir);
+        self.row_winecfg_btn.set_label(if winecfg_running {
+            "winecfg 运行中…"
+        } else {
+            "打开 winecfg"
+        });
+        self.row_winecfg_btn.set_sensitive(!winecfg_running);
 
         let gpu_mode = gs.gpu_override.unwrap_or(st.config.gpu_mode);
         let gpu_text = if gpu_mode == GpuMode::AutoDiscrete {

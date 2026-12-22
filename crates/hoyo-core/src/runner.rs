@@ -26,6 +26,16 @@ pub struct LaunchRequest<'a> {
     pub log_file: PathBuf,
 }
 
+#[derive(Debug, Clone)]
+pub struct WinecfgRequest<'a> {
+    pub game_id: GameId,
+    pub prefix_dir: &'a Path,
+    pub proton_path: &'a Path,
+    pub config: &'a AppConfig,
+    pub umu_path: Option<PathBuf>,
+    pub log_file: PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub program: PathBuf,
@@ -44,6 +54,29 @@ pub struct RunningGame {
 }
 
 impl RunningGame {
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        Ok(self.child.try_wait()?)
+    }
+
+    pub async fn wait(&mut self) -> Result<std::process::ExitStatus> {
+        Ok(self.child.wait().await?)
+    }
+
+    pub async fn kill(&mut self) -> Result<()> {
+        Ok(self.child.kill().await?)
+    }
+}
+
+pub struct RunningTool {
+    pub log_file: PathBuf,
+    child: Child,
+}
+
+impl RunningTool {
     pub fn id(&self) -> Option<u32> {
         self.child.id()
     }
@@ -165,9 +198,58 @@ pub fn build_launch_spec(req: &LaunchRequest<'_>, hooks: &[&dyn LaunchHook]) -> 
     Ok(spec)
 }
 
-pub fn spawn_game(game_id: GameId, spec: &LaunchSpec) -> Result<RunningGame> {
+/// 构造在指定游戏 Wine Prefix 下打开 `winecfg` 的启动命令（通过 `umu-run`）。
+pub fn build_winecfg_spec(req: &WinecfgRequest<'_>) -> Result<LaunchSpec> {
+    let umu_path = req
+        .umu_path
+        .clone()
+        .or_else(|| which::which("umu-run").ok())
+        .ok_or(CoreError::UmuNotFound)?;
+
+    let meta = req.game_id.meta();
+    let gs = req.config.game_settings(req.game_id.kind);
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PROTONPATH".into(),
+        req.proton_path.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "WINEPREFIX".into(),
+        req.prefix_dir.to_string_lossy().into_owned(),
+    );
+    env.insert("GAMEID".into(), meta.umu_game_id.into());
+    env.insert("STORE".into(), "none".into());
+
+    // 保留用户单游戏环境变量（如 PROTON_ENABLE_WAYLAND、PROTON_USE_WOW64、LANG 等）。
+    for (k, v) in gs.extra_env {
+        if !k.trim().is_empty() {
+            env.insert(k, v);
+        }
+    }
+
+    // 使用 run 触发全新 Prefix 初始化且不运行 protonfixes/dwfixes，也不阻塞 wineserver -w；
+    // 禁用 UMU_USE_STEAM 以避免 dwproton/GE-Proton 额外拉起 steam.exe。
+    env.insert("PROTON_VERB".into(), "run".into());
+    env.insert("UMU_USE_STEAM".into(), "0".into());
+
+    Ok(LaunchSpec {
+        program: umu_path,
+        args: vec!["winecfg".into()],
+        cwd: req.prefix_dir.to_path_buf(),
+        env,
+        log_file: req.log_file.clone(),
+        using_gamemode: false,
+        using_discrete_gpu: false,
+    })
+}
+
+fn spawn_launch_spec(spec: &LaunchSpec) -> Result<Child> {
     if let Some(prefix) = spec.env.get("WINEPREFIX") {
         std::fs::create_dir_all(prefix).map_err(|e| CoreError::io_path(prefix, e))?;
+    }
+    if !spec.cwd.as_os_str().is_empty() {
+        std::fs::create_dir_all(&spec.cwd).map_err(|e| CoreError::io_path(&spec.cwd, e))?;
     }
     if let Some(parent) = spec.log_file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| CoreError::io_path(parent, e))?;
@@ -187,9 +269,21 @@ pub fn spawn_game(game_id: GameId, spec: &LaunchSpec) -> Result<RunningGame> {
         .stderr(Stdio::from(log_err))
         .kill_on_drop(false);
 
-    let child = cmd.spawn()?;
+    Ok(cmd.spawn()?)
+}
+
+pub fn spawn_game(game_id: GameId, spec: &LaunchSpec) -> Result<RunningGame> {
+    let child = spawn_launch_spec(spec)?;
     Ok(RunningGame {
         game_id,
+        log_file: spec.log_file.clone(),
+        child,
+    })
+}
+
+pub fn spawn_winecfg(spec: &LaunchSpec) -> Result<RunningTool> {
+    let child = spawn_launch_spec(spec)?;
+    Ok(RunningTool {
         log_file: spec.log_file.clone(),
         child,
     })

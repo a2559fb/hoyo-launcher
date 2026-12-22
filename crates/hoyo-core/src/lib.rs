@@ -23,6 +23,7 @@ pub use proton::{
     download_latest_dwproton, find_latest_dwproton_asset, resolve_proton, scan_protons,
 };
 pub use runner::{
-    LaunchHook, LaunchRequest, LaunchSpec, RunningGame, build_launch_spec, detect_gamemoderun,
-    detect_umu_run, format_command_preview, spawn_game,
+    LaunchHook, LaunchRequest, LaunchSpec, RunningGame, RunningTool, WinecfgRequest,
+    build_launch_spec, build_winecfg_spec, detect_gamemoderun, detect_umu_run,
+    format_command_preview, spawn_game, spawn_winecfg,
 };

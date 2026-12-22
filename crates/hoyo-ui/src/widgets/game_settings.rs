@@ -16,6 +16,7 @@ pub fn show_game_settings_dialog(
     kind: GameKind,
     on_changed: Rc<dyn Fn()>,
     on_switch_region: Rc<dyn Fn()>,
+    on_open_winecfg: Rc<dyn Fn()>,
     on_open_log: Rc<dyn Fn()>,
 ) {
     let dialog = adw::PreferencesDialog::new();
@@ -278,6 +279,34 @@ pub fn show_game_settings_dialog(
         });
     }
     launch_group.add(&env_row);
+
+    let (prefix_dir, winecfg_running) = {
+        let st = state.borrow();
+        let dir = st.config.resolve_prefix_dir(kind);
+        let running = st.running_winecfg_prefixes.contains(&dir);
+        (dir, running)
+    };
+    let winecfg_row = adw::ActionRow::builder()
+        .title("Wine 配置 (winecfg)")
+        .subtitle(prefix_dir.display().to_string())
+        .build();
+    let open_winecfg_btn = gtk::Button::with_label(if winecfg_running {
+        "winecfg 运行中…"
+    } else {
+        "打开 winecfg"
+    });
+    open_winecfg_btn.set_valign(gtk::Align::Center);
+    open_winecfg_btn.set_sensitive(!winecfg_running);
+    {
+        let on_winecfg = on_open_winecfg.clone();
+        let dlg_ref = dialog.clone();
+        open_winecfg_btn.connect_clicked(move |_| {
+            dlg_ref.close();
+            on_winecfg();
+        });
+    }
+    winecfg_row.add_suffix(&open_winecfg_btn);
+    launch_group.add(&winecfg_row);
 
     let log_row = adw::ActionRow::builder()
         .title("启动日志")

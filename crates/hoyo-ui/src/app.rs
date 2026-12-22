@@ -12,7 +12,7 @@ use hoyo_core::api::{HttpClient, HypClient, build_http_client};
 use hoyo_core::downloader::{DownloadControl, TaskPhase, TransferProgress};
 use hoyo_core::{
     AppConfig, CoreError, GameId, LaunchRequest, LauncherPaths, LocalInstall, ProtonResolution,
-    Region, RunningGame, StorageMode,
+    Region, RunningGame, StorageMode, WinecfgRequest,
 };
 
 use crate::state::{ActiveTask, AppState, UiEvent};
@@ -799,6 +799,97 @@ fn build_ui(app: &adw::Application) {
         })
     };
 
+    let open_winecfg_action: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let refresh_all = refresh_all.clone();
+        let show_toast = show_toast.clone();
+        let start_download_dwproton = start_download_dwproton.clone();
+        Rc::new(move || {
+            let launch_data = {
+                let mut st = state.borrow_mut();
+                let id = st.current_game_id();
+                let prefix_dir = st.config.resolve_prefix_dir(id.kind);
+                if st.running_winecfg_prefixes.contains(&prefix_dir) {
+                    drop(st);
+                    show_toast("当前 Wine Prefix 的 winecfg 已在运行".into());
+                    return;
+                }
+                let log_file = st
+                    .paths
+                    .logs_dir
+                    .join(format!("{}-winecfg.log", id.kind.slug()));
+                match st.resolve_proton_for(id.kind) {
+                    Ok(ProtonResolution::NeedsDownload) => {
+                        drop(st);
+                        show_toast("未找到本地 Proton，正在自动下载 dwproton…".into());
+                        start_download_dwproton();
+                        return;
+                    }
+                    Err(e) => {
+                        drop(st);
+                        show_toast(format!("Proton 配置错误：{e}"));
+                        return;
+                    }
+                    Ok(ProtonResolution::Found(proton)) => {
+                        let req = WinecfgRequest {
+                            game_id: id,
+                            prefix_dir: &prefix_dir,
+                            proton_path: &proton.path,
+                            config: &st.config,
+                            umu_path: st.umu_path.clone(),
+                            log_file,
+                        };
+                        match hoyo_core::build_winecfg_spec(&req) {
+                            Ok(spec) => {
+                                st.running_winecfg_prefixes.insert(prefix_dir.clone());
+                                (id, prefix_dir, spec)
+                            }
+                            Err(e) => {
+                                drop(st);
+                                show_toast(format!("无法打开 winecfg：{e}"));
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+
+            let (id, prefix_dir, spec) = launch_data;
+            let preview = hoyo_core::format_command_preview(&spec);
+            tracing::info!("打开 {} winecfg: {preview}", id.kind.slug());
+            refresh_all();
+            show_toast(format!("正在打开 {} 的 winecfg…", id.kind.display_name()));
+
+            let tx = ctx.tx.clone();
+            ctx.rt.spawn(async move {
+                match hoyo_core::spawn_winecfg(&spec) {
+                    Ok(mut tool) => {
+                        tracing::info!("{} winecfg 已启动 (pid={:?})", id.kind.slug(), tool.id());
+                        let code = tool.wait().await.ok().and_then(|s| s.code());
+                        let _ = tx
+                            .send(UiEvent::WinecfgExited {
+                                game_id: id,
+                                prefix_dir,
+                                code,
+                                log_file: tool.log_file,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(UiEvent::WinecfgFailed {
+                                game_id: id,
+                                prefix_dir,
+                                error: e.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            });
+        })
+    };
+
     let open_log_action: Rc<dyn Fn()> = {
         let window = window.clone();
         let state = state.clone();
@@ -841,6 +932,7 @@ fn build_ui(app: &adw::Application) {
         let state = state.clone();
         let refresh_all = refresh_all.clone();
         let on_sw = start_region_switch.clone();
+        let on_winecfg = open_winecfg_action.clone();
         let on_log = open_log_action.clone();
         Rc::new(move || {
             let kind = state.borrow().selected_game;
@@ -850,6 +942,7 @@ fn build_ui(app: &adw::Application) {
                 kind,
                 refresh_all.clone(),
                 on_sw.clone(),
+                on_winecfg.clone(),
                 on_log.clone(),
             );
         })
@@ -875,6 +968,11 @@ fn build_ui(app: &adw::Application) {
         let op = open_dir_action.clone();
         act_open.connect_activate(move |_, _| op());
         window.add_action(&act_open);
+
+        let act_winecfg = gtk::gio::SimpleAction::new("open-winecfg", None);
+        let ow = open_winecfg_action.clone();
+        act_winecfg.connect_activate(move |_, _| ow());
+        window.add_action(&act_winecfg);
 
         let act_log = gtk::gio::SimpleAction::new("open-log", None);
         let ol = open_log_action.clone();
@@ -972,6 +1070,7 @@ fn build_ui(app: &adw::Application) {
         on_import_dir: import_dir_action,
         on_switch_region: start_region_switch,
         on_open_game_settings: open_game_settings,
+        on_open_winecfg: open_winecfg_action.clone(),
         on_refresh_metadata: {
             let fetch = fetch_snapshots.clone();
             let state = state.clone();
@@ -1149,6 +1248,43 @@ fn build_ui(app: &adw::Application) {
                         state.borrow_mut().running_games.remove(&game_id);
                         refresh_all();
                         show_toast(format!("启动失败：{error}"));
+                    }
+                    UiEvent::WinecfgExited {
+                        game_id,
+                        prefix_dir,
+                        code,
+                        log_file,
+                    } => {
+                        tracing::info!("{} winecfg 已退出 (code={code:?})", game_id.kind.slug());
+                        state
+                            .borrow_mut()
+                            .running_winecfg_prefixes
+                            .remove(&prefix_dir);
+                        refresh_all();
+                        if let Some(c) = code
+                            && c != 0
+                        {
+                            show_toast(format!(
+                                "{} winecfg 异常退出 (code={c})，日志：{}",
+                                game_id.kind.display_name(),
+                                log_file.display()
+                            ));
+                        }
+                    }
+                    UiEvent::WinecfgFailed {
+                        game_id,
+                        prefix_dir,
+                        error,
+                    } => {
+                        state
+                            .borrow_mut()
+                            .running_winecfg_prefixes
+                            .remove(&prefix_dir);
+                        refresh_all();
+                        show_toast(format!(
+                            "无法打开 {} 的 winecfg：{error}",
+                            game_id.kind.display_name()
+                        ));
                     }
                 }
             }
