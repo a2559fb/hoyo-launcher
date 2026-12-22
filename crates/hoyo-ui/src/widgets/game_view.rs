@@ -411,7 +411,10 @@ impl GameView {
         let remote_pre = st.remote_pre_tag(id).map(str::to_string);
         let local_pre = st.predownload_meta(id);
         let running = st.running_games.contains(&id);
-        let task_active = st.active_task.as_ref().is_some_and(|t| t.game_id == id);
+        let storage_mode = st.config.effective_storage_mode(kind);
+        let task_active = st.active_task.as_ref().is_some_and(|t| {
+            t.game_id == id || (storage_mode == StorageMode::Merged && t.game_id.kind == kind)
+        });
 
         self.header_title_suppress.set(true);
         match region {
@@ -435,7 +438,6 @@ impl GameView {
         };
         self.badge_version.set_text(&version_text);
 
-        let storage_mode = st.config.effective_storage_mode(kind);
         self.badge_storage
             .set_text(match (kind.supports_region_switch(), storage_mode) {
                 (false, _) => "独立目录（不同步）",
@@ -609,9 +611,10 @@ impl GameView {
         self.row_storage.set_subtitle(&storage_sub);
 
         if kind.supports_region_switch() && storage_mode == StorageMode::Merged && local.is_some() {
+            let switch_target = if needs_switch { region } else { region.other() };
             self.row_switch_btn.set_visible(true);
             self.row_switch_btn
-                .set_label(&format!("切到{}", region.other().display_name()));
+                .set_label(&format!("切到{}", switch_target.display_name()));
         } else {
             self.row_switch_btn.set_visible(false);
         }

@@ -1,9 +1,12 @@
 use prost::Message;
 use serde::Deserialize;
+use std::time::Duration;
 
-use crate::api::hyp::{BranchDetail, HypEnvelope, de_u64_lenient};
+use crate::api::hyp::{BranchDetail, HypEnvelope, de_u64_lenient, get_json_with_retry};
 use crate::error::{CoreError, Result};
 use crate::game::Region;
+
+const MANIFEST_MAX_RETRIES: usize = 4;
 
 /// 与线上 `protoc --decode_raw` 实测一致的 Sophon Manifest Protobuf 结构。
 #[derive(Clone, PartialEq, Message)]
@@ -123,17 +126,16 @@ pub async fn fetch_build(
     branch: &BranchDetail,
 ) -> Result<SophonBuild> {
     let url = format!("{}/getBuild", region.sophon_api_base());
-    let env: HypEnvelope<SophonBuild> = client
-        .get(url)
-        .query(&[
+    let env: HypEnvelope<SophonBuild> = get_json_with_retry(
+        client,
+        &url,
+        &[
             ("branch", branch.branch.as_str()),
             ("package_id", branch.package_id.as_str()),
             ("password", branch.password.as_str()),
-        ])
-        .send()
-        .await?
-        .json()
-        .await?;
+        ],
+    )
+    .await?;
     env.into_data()
 }
 
@@ -146,14 +148,102 @@ pub async fn fetch_manifest_proto(
         &entry.manifest.id,
         &entry.manifest_download.url_suffix,
     );
-    let bytes = client.get(&url).send().await?.bytes().await?;
-    let decompressed = if entry.manifest_download.compression == 1 || is_zstd_magic(&bytes) {
-        zstd::stream::decode_all(bytes.as_ref())
-            .map_err(|e| CoreError::ExtractFailed(format!("Manifest zstd 解压失败: {e}")))?
-    } else {
-        bytes.to_vec()
-    };
-    Ok(SophonManifestProto::decode(decompressed.as_slice())?)
+    let expected_compressed = entry.manifest.compressed_size;
+    let force_zstd = entry.manifest_download.compression == 1;
+    let mut last_err = None;
+
+    for attempt in 0..MANIFEST_MAX_RETRIES {
+        let fetched = match client.get(&url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    match resp.bytes().await {
+                        Ok(b) => Ok(b),
+                        Err(e) => Err((CoreError::Http(e), true)),
+                    }
+                } else {
+                    let retryable = status.is_server_error() || status == 429 || status == 408;
+                    Err((
+                        CoreError::Api {
+                            code: status.as_u16() as i64,
+                            message: format!("下载清单失败 ({status}): {url}"),
+                        },
+                        retryable,
+                    ))
+                }
+            }
+            Err(e) => Err((CoreError::Http(e), true)),
+        };
+
+        let bytes = match fetched {
+            Ok(b) => {
+                if expected_compressed > 0 && b.len() as u64 != expected_compressed {
+                    let err = CoreError::ExtractFailed(format!(
+                        "清单 {} 下载不完整（{} / {} 字节）",
+                        entry.manifest.id,
+                        b.len(),
+                        expected_compressed
+                    ));
+                    if attempt + 1 >= MANIFEST_MAX_RETRIES {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        "清单下载不完整（第 {}/{} 次），将重试: {err}",
+                        attempt + 1,
+                        MANIFEST_MAX_RETRIES
+                    );
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(400 * (1 << attempt))).await;
+                    continue;
+                }
+                b
+            }
+            Err((err, retryable)) => {
+                if !retryable || attempt + 1 >= MANIFEST_MAX_RETRIES {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    "下载清单失败（第 {}/{} 次），将重试: {url} ({err})",
+                    attempt + 1,
+                    MANIFEST_MAX_RETRIES
+                );
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(400 * (1 << attempt))).await;
+                continue;
+            }
+        };
+
+        let decode_res = tokio::task::spawn_blocking(move || -> Result<SophonManifestProto> {
+            let decompressed = if force_zstd || is_zstd_magic(&bytes) {
+                zstd::stream::decode_all(bytes.as_ref())
+                    .map_err(|e| CoreError::ExtractFailed(format!("Manifest zstd 解压失败: {e}")))?
+            } else {
+                bytes.to_vec()
+            };
+            Ok(SophonManifestProto::decode(decompressed.as_slice())?)
+        })
+        .await
+        .map_err(|e| CoreError::ExtractFailed(e.to_string()))?;
+
+        match decode_res {
+            Ok(proto) => return Ok(proto),
+            Err(err) => {
+                if attempt + 1 >= MANIFEST_MAX_RETRIES {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    "解压/解析清单失败（第 {}/{} 次），将重试: {} ({err})",
+                    attempt + 1,
+                    MANIFEST_MAX_RETRIES,
+                    entry.manifest.id
+                );
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(400 * (1 << attempt))).await;
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| CoreError::Other(format!("下载清单失败: {url}"))))
 }
 
 fn is_zstd_magic(bytes: &[u8]) -> bool {

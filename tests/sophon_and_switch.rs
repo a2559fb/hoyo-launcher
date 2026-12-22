@@ -1,17 +1,18 @@
 use hoyo_core::api::{
     AssetChunk, AssetProperty, SophonDownloadInfo, SophonManifestEntry, SophonManifestMeta,
-    SophonManifestProto, build_http_client, filter_base_manifests_by_voice,
+    SophonManifestProto, build_http_client, fetch_manifest_proto, filter_base_manifests_by_voice,
     filter_manifests_by_voice,
 };
 use hoyo_core::downloader::region_switch::switch_region_with_sources;
 use hoyo_core::downloader::sophon_engine::{
     AssetSource, apply_predownload, predownload_with_sources, sync_assets_streaming,
 };
-use hoyo_core::downloader::{DownloadControl, md5_hex};
+use hoyo_core::downloader::{DownloadControl, TaskPhase, md5_hex};
 use hoyo_core::{CoreError, GameId, GameKind, Region, read_merged_active_region};
 use prost::Message;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -372,4 +373,135 @@ fn voice_filter_handles_prefixed_chapter_manifests() {
         .map(|e| e.matching_field.as_str())
         .collect();
     assert_eq!(base_only, vec!["game", "zh-cn"]);
+}
+
+#[tokio::test]
+async fn fetch_manifest_retries_on_503_and_truncated_body() {
+    let raw_proto = SophonManifestProto {
+        assets: vec![AssetProperty {
+            asset_name: "ok.bin".into(),
+            asset_chunks: vec![],
+            asset_type: 0,
+            asset_size: 0,
+            asset_hash_md5: String::new(),
+        }],
+    }
+    .encode_to_vec();
+    let compressed = zstd::stream::encode_all(raw_proto.as_slice(), 1).unwrap();
+    let expected_len = compressed.len() as u64;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    let body_srv = compressed.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let attempts_conn = Arc::clone(&attempts_srv);
+            let body = body_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let n = attempts_conn.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else if n == 1 {
+                    let partial = &body[..body.len().saturating_sub(2).max(1)];
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        partial.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(partial).await;
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                }
+            });
+        }
+    });
+
+    let entry = SophonManifestEntry {
+        category_id: "1".into(),
+        category_name: "game".into(),
+        matching_field: "game".into(),
+        manifest: SophonManifestMeta {
+            id: "manifest_test".into(),
+            checksum: String::new(),
+            compressed_size: expected_len,
+            uncompressed_size: raw_proto.len() as u64,
+        },
+        chunk_download: SophonDownloadInfo {
+            encryption: 0,
+            password: String::new(),
+            compression: 1,
+            url_prefix: format!("http://{addr}"),
+            url_suffix: String::new(),
+        },
+        manifest_download: SophonDownloadInfo {
+            encryption: 0,
+            password: String::new(),
+            compression: 1,
+            url_prefix: format!("http://{addr}"),
+            url_suffix: String::new(),
+        },
+        stats: None,
+    };
+
+    let client = build_http_client().unwrap();
+    let proto = fetch_manifest_proto(&client, &entry).await.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(proto.assets.len(), 1);
+    assert_eq!(proto.assets[0].asset_name, "ok.bin");
+}
+
+#[tokio::test]
+async fn predownload_reports_verifying_progress_and_preserves_existing_files() {
+    let mut store = HashMap::new();
+    let asset = make_asset(
+        "data/live.blk",
+        b"new-version-bytes",
+        "chk_new_live",
+        &mut store,
+    );
+    let base_url = start_chunk_server(store).await;
+    let client = build_http_client().unwrap();
+    let tmp = tempdir().unwrap();
+    let game_dir = tmp.path().join("game");
+    std::fs::create_dir_all(game_dir.join("data")).unwrap();
+    std::fs::write(game_dir.join("data/live.blk"), b"current-live-bytes").unwrap();
+
+    let sources = vec![AssetSource {
+        url_prefix: base_url,
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![asset],
+    }];
+    let control = Arc::new(DownloadControl::new());
+    let mut phases = Vec::new();
+    let meta = predownload_with_sources(
+        &client,
+        &game_dir,
+        "4.8.0",
+        &sources,
+        2,
+        &control,
+        &mut |p| phases.push(p.phase),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(meta.tag, "4.8.0");
+    assert!(phases.contains(&TaskPhase::Verifying));
+    assert_eq!(
+        std::fs::read(game_dir.join("data/live.blk")).unwrap(),
+        b"current-live-bytes"
+    );
 }

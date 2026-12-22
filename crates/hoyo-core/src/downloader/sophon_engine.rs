@@ -1,3 +1,4 @@
+use futures_util::stream::{self, StreamExt};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -175,7 +176,7 @@ where
 {
     on_progress(TransferProgress {
         phase: TaskPhase::FetchingManifest,
-        message: "正在获取预下载清单".into(),
+        message: "正在获取预下载分支信息".into(),
         downloaded_bytes: 0,
         total_bytes: 0,
         completed_items: 0,
@@ -188,13 +189,50 @@ where
     let pre = branch
         .pre_download
         .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 当前无预下载", id.biz())))?;
-    let sources = fetch_sources_for_branch(client, id, &pre, voice_langs, control).await?;
 
-    predownload_with_sources(
+    let local_version = GameConfigIni::read(game_dir)
+        .ok()
+        .and_then(|c| c.game_version);
+    let main_for_baseline = branch
+        .main
+        .filter(|m| local_version.as_deref() == Some(m.tag.as_str()));
+
+    let (sources, baseline) = if let Some(main_br) = main_for_baseline {
+        control.wait_if_paused_or_cancelled().await?;
+        on_progress(TransferProgress {
+            phase: TaskPhase::FetchingManifest,
+            message: "正在获取预下载与当前版本清单".into(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            completed_items: 0,
+            total_items: 0,
+            speed_bps: 0.0,
+        });
+        let (pre_sources, base_sources) = tokio::try_join!(
+            fetch_sources_for_branch(client, id, &pre, voice_langs, control),
+            fetch_sources_for_branch(client, id, &main_br, voice_langs, control),
+        )?;
+        (pre_sources, Some(base_sources))
+    } else {
+        on_progress(TransferProgress {
+            phase: TaskPhase::FetchingManifest,
+            message: "正在获取预下载清单".into(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            completed_items: 0,
+            total_items: 0,
+            speed_bps: 0.0,
+        });
+        let pre_sources = fetch_sources_for_branch(client, id, &pre, voice_langs, control).await?;
+        (pre_sources, None)
+    };
+
+    predownload_with_baseline(
         client,
         game_dir,
         &pre.tag,
         &sources,
+        baseline.as_deref(),
         concurrency,
         control,
         &mut on_progress,
@@ -214,36 +252,159 @@ pub async fn predownload_with_sources<F>(
 where
     F: FnMut(TransferProgress) + Send,
 {
+    predownload_with_baseline(
+        client,
+        game_dir,
+        tag,
+        sources,
+        None,
+        concurrency,
+        control,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn predownload_with_baseline<F>(
+    client: &reqwest::Client,
+    game_dir: &Path,
+    tag: &str,
+    sources: &[AssetSource],
+    baseline: Option<&[AssetSource]>,
+    concurrency: usize,
+    control: &Arc<DownloadControl>,
+    on_progress: &mut F,
+) -> Result<PredownloadMeta>
+where
+    F: FnMut(TransferProgress) + Send,
+{
     let stage_dir = predownload_root(game_dir).join(tag);
     let chunks_dir = stage_dir.join("chunks");
     std::fs::create_dir_all(&chunks_dir).map_err(|e| CoreError::io_path(&chunks_dir, e))?;
 
-    // 先对比本地文件，找出尚未一致的资产所需 chunk（去重）。
+    let assets_total: u64 = sources.iter().map(|s| s.assets.len() as u64).sum();
+    on_progress(TransferProgress {
+        phase: TaskPhase::Verifying,
+        message: format!("正在比对预下载差异 (0/{assets_total})"),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        completed_items: 0,
+        total_items: assets_total,
+        speed_bps: 0.0,
+    });
+
+    let baseline_map: HashMap<String, &AssetProperty> = match baseline {
+        Some(base_sources) => {
+            let mut map = HashMap::new();
+            for s in base_sources {
+                for a in &s.assets {
+                    if !a.is_directory() {
+                        map.insert(a.asset_name.replace('\\', "/"), a);
+                    }
+                }
+            }
+            map
+        }
+        None => HashMap::new(),
+    };
+
+    // 先对比基线清单与本地文件，找出尚未一致的资产所需 chunk（去重）。
     let mut pending_chunks: HashMap<String, (AssetChunk, String, String)> = HashMap::new();
+    let mut assets_checked = 0u64;
+    let mut last_report = Instant::now();
+
     for source in sources {
         for asset in &source.assets {
             control.wait_if_paused_or_cancelled().await?;
-            if asset.is_directory() {
-                continue;
-            }
-            let rel = sanitize_rel_path(&asset.asset_name)?;
-            let target = game_dir.join(&rel);
-            if file_matches_asset(&target, asset) {
-                continue;
-            }
-            for chunk in &asset.asset_chunks {
-                if chunks_dir.join(&chunk.chunk_name).is_file() {
-                    continue;
+            assets_checked += 1;
+
+            if !asset.is_directory() {
+                let rel = sanitize_rel_path(&asset.asset_name)?;
+                let target = game_dir.join(&rel);
+                let disk_len = std::fs::metadata(&target).ok().map(|m| m.len());
+                let norm_name = asset.asset_name.replace('\\', "/");
+                let base_asset = baseline_map.get(&norm_name).copied();
+                let new_size = asset.asset_size.max(0) as u64;
+
+                let mut skip_all = false;
+                let mut skip_chunks: HashSet<(i64, i64, String)> = HashSet::new();
+
+                if let Some(len) = disk_len {
+                    if let Some(base) = base_asset {
+                        let base_size = base.asset_size.max(0) as u64;
+                        if base_size == new_size
+                            && base
+                                .asset_hash_md5
+                                .eq_ignore_ascii_case(&asset.asset_hash_md5)
+                            && len == new_size
+                        {
+                            // 基线与目标清单完全一致且本地文件尺寸匹配，跳过整文件 MD5 计算。
+                            skip_all = true;
+                        } else if len == base_size && len != new_size {
+                            for c in &base.asset_chunks {
+                                if !c.chunk_decompressed_hash_md5.is_empty() {
+                                    skip_chunks.insert((
+                                        c.chunk_on_file_offset,
+                                        c.chunk_size_decompressed,
+                                        c.chunk_decompressed_hash_md5.to_ascii_lowercase(),
+                                    ));
+                                }
+                            }
+                        } else if len == new_size
+                            && file_matches_asset_async(target.clone(), asset.clone()).await
+                        {
+                            skip_all = true;
+                        }
+                    } else if len == new_size
+                        && file_matches_asset_async(target.clone(), asset.clone()).await
+                    {
+                        skip_all = true;
+                    }
                 }
-                pending_chunks
-                    .entry(chunk.chunk_name.clone())
-                    .or_insert_with(|| {
-                        (
-                            chunk.clone(),
-                            source.url_prefix.clone(),
-                            source.url_suffix.clone(),
-                        )
-                    });
+
+                if !skip_all {
+                    for chunk in &asset.asset_chunks {
+                        if !skip_chunks.is_empty() {
+                            let ck = (
+                                chunk.chunk_on_file_offset,
+                                chunk.chunk_size_decompressed,
+                                chunk.chunk_decompressed_hash_md5.to_ascii_lowercase(),
+                            );
+                            if skip_chunks.contains(&ck) {
+                                continue;
+                            }
+                        }
+                        if chunks_dir.join(&chunk.chunk_name).is_file() {
+                            continue;
+                        }
+                        pending_chunks
+                            .entry(chunk.chunk_name.clone())
+                            .or_insert_with(|| {
+                                (
+                                    chunk.clone(),
+                                    source.url_prefix.clone(),
+                                    source.url_suffix.clone(),
+                                )
+                            });
+                    }
+                }
+            }
+
+            if assets_checked % 50 == 0
+                || assets_checked == assets_total
+                || last_report.elapsed() >= Duration::from_millis(150)
+            {
+                last_report = Instant::now();
+                on_progress(TransferProgress {
+                    phase: TaskPhase::Verifying,
+                    message: format!("正在比对预下载差异 ({assets_checked}/{assets_total})"),
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    completed_items: assets_checked,
+                    total_items: assets_total,
+                    speed_bps: 0.0,
+                });
             }
         }
     }
@@ -436,18 +597,30 @@ async fn fetch_sources_for_branch(
 ) -> Result<Vec<AssetSource>> {
     control.wait_if_paused_or_cancelled().await?;
     let build = fetch_build(client, id.region, branch).await?;
-    let selected = filter_manifests_by_voice(&build.manifests, voice_langs);
-    let mut sources = Vec::with_capacity(selected.len());
+    let selected: Vec<_> = filter_manifests_by_voice(&build.manifests, voice_langs)
+        .into_iter()
+        .cloned()
+        .collect();
 
-    for entry in selected {
-        control.wait_if_paused_or_cancelled().await?;
-        let proto = fetch_manifest_proto(client, entry).await?;
-        sources.push(AssetSource {
-            url_prefix: entry.chunk_download.url_prefix.clone(),
-            url_suffix: entry.chunk_download.url_suffix.clone(),
-            compressed: entry.chunk_download.compression == 1,
-            assets: proto.assets,
-        });
+    let mut results = stream::iter(selected.into_iter().map(|entry| {
+        let client = client.clone();
+        let control = Arc::clone(control);
+        async move {
+            control.wait_if_paused_or_cancelled().await?;
+            let proto = fetch_manifest_proto(&client, &entry).await?;
+            Ok::<AssetSource, CoreError>(AssetSource {
+                url_prefix: entry.chunk_download.url_prefix,
+                url_suffix: entry.chunk_download.url_suffix,
+                compressed: entry.chunk_download.compression == 1,
+                assets: proto.assets,
+            })
+        }
+    }))
+    .buffer_unordered(4);
+
+    let mut sources = Vec::new();
+    while let Some(res) = results.next().await {
+        sources.push(res?);
     }
     Ok(sources)
 }
@@ -475,6 +648,7 @@ where
     let mut total_bytes = 0u64;
     let mut assets_total = 0u64;
     let mut assets_checked = 0u64;
+    let mut last_report = Instant::now();
 
     for source in sources {
         assets_total += source.assets.len() as u64;
@@ -512,7 +686,22 @@ where
                 continue;
             }
 
-            if file_matches_asset(&full_path, asset) {
+            if file_matches_asset_async(full_path.clone(), asset.clone()).await {
+                if assets_checked % 50 == 0
+                    || assets_checked == assets_total
+                    || last_report.elapsed() >= Duration::from_millis(200)
+                {
+                    last_report = Instant::now();
+                    on_progress(TransferProgress {
+                        phase: TaskPhase::Verifying,
+                        message: format!("正在校验本地文件 ({assets_checked}/{assets_total})"),
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        completed_items: assets_checked,
+                        total_items: assets_total,
+                        speed_bps: 0.0,
+                    });
+                }
                 continue;
             }
 
@@ -550,7 +739,11 @@ where
                 });
             }
 
-            if assets_checked % 200 == 0 || assets_checked == assets_total {
+            if assets_checked % 50 == 0
+                || assets_checked == assets_total
+                || last_report.elapsed() >= Duration::from_millis(200)
+            {
+                last_report = Instant::now();
                 on_progress(TransferProgress {
                     phase: TaskPhase::Verifying,
                     message: format!("正在校验本地文件 ({assets_checked}/{assets_total})"),
@@ -765,8 +958,8 @@ where
     .await
 }
 
-fn file_matches_asset(path: &Path, asset: &AssetProperty) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+async fn file_matches_asset_async(path: PathBuf, asset: AssetProperty) -> bool {
+    let Ok(meta) = std::fs::metadata(&path) else {
         return false;
     };
     if meta.len() != asset.asset_size.max(0) as u64 {
@@ -775,9 +968,14 @@ fn file_matches_asset(path: &Path, asset: &AssetProperty) -> bool {
     if asset.asset_hash_md5.is_empty() {
         return true;
     }
-    md5_file_hex(path)
-        .map(|h| h.eq_ignore_ascii_case(&asset.asset_hash_md5))
-        .unwrap_or(false)
+    let expected = asset.asset_hash_md5;
+    tokio::task::spawn_blocking(move || {
+        md5_file_hex(&path)
+            .map(|h| h.eq_ignore_ascii_case(&expected))
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn chunk_matches_on_disk(file: &std::fs::File, chunk: &AssetChunk) -> bool {

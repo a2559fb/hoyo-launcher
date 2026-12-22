@@ -2,6 +2,7 @@ use futures_util::stream::{self, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::api::HypClient;
 use crate::api::sophon::{
@@ -41,18 +42,36 @@ pub struct SwitchPlan {
     pub sample_downloads: Vec<String>,
 }
 
-async fn fetch_region_sources(
+async fn fetch_region_sources<F>(
     client: &reqwest::Client,
     kind: GameKind,
     from: Region,
     to: Region,
     voice_langs: &[String],
-) -> Result<(String, Vec<AssetSource>, Vec<AssetSource>)> {
+    control: Option<&Arc<DownloadControl>>,
+    on_progress: &mut F,
+) -> Result<(String, Vec<AssetSource>, Vec<AssetSource>)>
+where
+    F: FnMut(TransferProgress) + Send,
+{
     if !kind.supports_region_switch() {
         return Err(CoreError::RegionSwitchUnsupported(
             kind.display_name().to_string(),
         ));
     }
+
+    if let Some(ctrl) = control {
+        ctrl.wait_if_paused_or_cancelled().await?;
+    }
+    on_progress(TransferProgress {
+        phase: TaskPhase::SwitchingRegion,
+        message: "正在获取双端版本分支…".into(),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        completed_items: 0,
+        total_items: 0,
+        speed_bps: 0.0,
+    });
 
     let hyp = HypClient::new(client.clone());
     let from_id = GameId::new(kind, from);
@@ -75,53 +94,83 @@ async fn fetch_region_sources(
         return Err(CoreError::RegionVersionMismatch { cn, global });
     }
 
+    if let Some(ctrl) = control {
+        ctrl.wait_if_paused_or_cancelled().await?;
+    }
     let (from_build, to_build) = tokio::try_join!(
         fetch_build(client, from, &from_main),
         fetch_build(client, to, &to_main),
     )?;
 
-    let from_entries: Vec<SophonManifestEntry> =
+    let from_entries: Vec<(bool, SophonManifestEntry)> =
         filter_base_manifests_by_voice(&from_build.manifests, voice_langs)
             .into_iter()
             .cloned()
+            .map(|e| (true, e))
             .collect();
-    let to_entries: Vec<SophonManifestEntry> =
+    let to_entries: Vec<(bool, SophonManifestEntry)> =
         filter_base_manifests_by_voice(&to_build.manifests, voice_langs)
             .into_iter()
             .cloned()
+            .map(|e| (false, e))
             .collect();
 
-    let (from_sources, to_sources) = tokio::try_join!(
-        fetch_manifest_sources(client, from_entries),
-        fetch_manifest_sources(client, to_entries),
-    )?;
+    let total_manifests = (from_entries.len() + to_entries.len()) as u64;
+    let mut done_manifests = 0u64;
+    on_progress(TransferProgress {
+        phase: TaskPhase::SwitchingRegion,
+        message: format!("正在拉取双端资源清单 (0/{total_manifests})…"),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        completed_items: 0,
+        total_items: total_manifests,
+        speed_bps: 0.0,
+    });
 
-    Ok((to_main.tag, from_sources, to_sources))
-}
-
-async fn fetch_manifest_sources(
-    client: &reqwest::Client,
-    entries: Vec<SophonManifestEntry>,
-) -> Result<Vec<AssetSource>> {
-    let mut results = stream::iter(entries.into_iter().map(|entry| {
+    let all_entries = from_entries.into_iter().chain(to_entries);
+    let mut results = stream::iter(all_entries.map(|(is_from, entry)| {
         let client = client.clone();
+        let control = control.cloned();
         async move {
+            if let Some(ref ctrl) = control {
+                ctrl.wait_if_paused_or_cancelled().await?;
+            }
             let proto = fetch_manifest_proto(&client, &entry).await?;
-            Ok::<AssetSource, CoreError>(AssetSource {
-                url_prefix: entry.chunk_download.url_prefix,
-                url_suffix: entry.chunk_download.url_suffix,
-                compressed: entry.chunk_download.compression == 1,
-                assets: proto.assets,
-            })
+            Ok::<(bool, AssetSource), CoreError>((
+                is_from,
+                AssetSource {
+                    url_prefix: entry.chunk_download.url_prefix,
+                    url_suffix: entry.chunk_download.url_suffix,
+                    compressed: entry.chunk_download.compression == 1,
+                    assets: proto.assets,
+                },
+            ))
         }
     }))
-    .buffer_unordered(8);
+    .buffer_unordered(4);
 
-    let mut sources = Vec::new();
+    let mut from_sources = Vec::new();
+    let mut to_sources = Vec::new();
     while let Some(res) = results.next().await {
-        sources.push(res?);
+        let (is_from, source) = res?;
+        if is_from {
+            from_sources.push(source);
+        } else {
+            to_sources.push(source);
+        }
+        done_manifests += 1;
+        on_progress(TransferProgress {
+            phase: TaskPhase::SwitchingRegion,
+            message: format!("正在拉取双端资源清单 ({done_manifests}/{total_manifests})…"),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            completed_items: done_manifests,
+            total_items: total_manifests,
+            speed_bps: 0.0,
+        });
     }
-    Ok(sources)
+
+    Ok((to_main.tag, from_sources, to_sources))
 }
 
 /// 只读干跑：拉取双端基础清单并与本地磁盘及 `.region_cache` 对比，估算切换开销。
@@ -134,8 +183,9 @@ pub async fn plan_region_switch(
     game_dir: &Path,
     voice_langs: &[String],
 ) -> Result<SwitchPlan> {
+    let mut noop = |_| {};
     let (version, from_sources, to_sources) =
-        fetch_region_sources(client, kind, from, to, voice_langs).await?;
+        fetch_region_sources(client, kind, from, to, voice_langs, None, &mut noop).await?;
     compute_switch_plan(
         kind,
         from,
@@ -266,8 +316,16 @@ where
         speed_bps: 0.0,
     });
 
-    let (version, from_sources, to_sources) =
-        fetch_region_sources(client, kind, from, to, voice_langs).await?;
+    let (version, from_sources, to_sources) = fetch_region_sources(
+        client,
+        kind,
+        from,
+        to,
+        voice_langs,
+        Some(control),
+        &mut on_progress,
+    )
+    .await?;
 
     switch_region_with_sources(
         client,
@@ -394,20 +452,38 @@ where
     }
 
     // 3. 对目标区缺失或哈希不同的文件，优先从 `.region_cache/<to>/` 移回，其余通过 Sophon 补下。
+    let diff_targets: Vec<&AssetProperty> = to_map
+        .iter()
+        .filter(|(lkey, to_asset)| {
+            !from_map.get(*lkey).is_some_and(|f| {
+                f.asset_hash_md5
+                    .eq_ignore_ascii_case(&to_asset.asset_hash_md5)
+            })
+        })
+        .map(|(_, a)| *a)
+        .collect();
+    let diff_total = diff_targets.len() as u64;
+    let mut diff_checked = 0u64;
+    let mut last_report = Instant::now();
+    on_progress(TransferProgress {
+        phase: TaskPhase::SwitchingRegion,
+        message: format!("正在比对双端差异与本地缓存 (0/{diff_total})…"),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        completed_items: 0,
+        total_items: diff_total,
+        speed_bps: 0.0,
+    });
+
     let mut missing_to_download = HashSet::new();
-    for (lkey, to_asset) in &to_map {
-        let matches_source = from_map.get(lkey).is_some_and(|f| {
-            f.asset_hash_md5
-                .eq_ignore_ascii_case(&to_asset.asset_hash_md5)
-        });
-        if matches_source {
-            continue;
-        }
+    for to_asset in diff_targets {
+        control.wait_if_paused_or_cancelled().await?;
+        diff_checked += 1;
 
         let rel = sanitize_rel_path(&to_asset.asset_name)?;
         let dst = game_dir.join(&rel);
         let cached = cache_to.join(&rel);
-        if cached.is_file() && hash_ok(&cached, to_asset) {
+        if cached.is_file() && hash_ok_async(cached.clone(), to_asset.clone()).await {
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| CoreError::io_path(parent, e))?;
             }
@@ -416,8 +492,24 @@ where
                 return Err(err);
             }
             restored_moves.push((cached, dst));
-        } else if !(dst.is_file() && hash_ok(&dst, to_asset)) {
+        } else if !(dst.is_file() && hash_ok_async(dst.clone(), to_asset.clone()).await) {
             missing_to_download.insert(to_asset.asset_name.clone());
+        }
+
+        if diff_checked % 10 == 0
+            || diff_checked == diff_total
+            || last_report.elapsed() >= Duration::from_millis(150)
+        {
+            last_report = Instant::now();
+            on_progress(TransferProgress {
+                phase: TaskPhase::SwitchingRegion,
+                message: format!("正在比对双端差异与本地缓存 ({diff_checked}/{diff_total})…"),
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                completed_items: diff_checked,
+                total_items: diff_total,
+                speed_bps: 0.0,
+            });
         }
     }
     let restored_from_cache = restored_moves.len();
@@ -524,6 +616,26 @@ fn hash_ok(path: &Path, asset: &AssetProperty) -> bool {
     md5_file_hex(path)
         .map(|h| h.eq_ignore_ascii_case(&asset.asset_hash_md5))
         .unwrap_or(false)
+}
+
+async fn hash_ok_async(path: PathBuf, asset: AssetProperty) -> bool {
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    if meta.len() != asset.asset_size.max(0) as u64 {
+        return false;
+    }
+    if asset.asset_hash_md5.is_empty() {
+        return true;
+    }
+    let expected = asset.asset_hash_md5;
+    tokio::task::spawn_blocking(move || {
+        md5_file_hex(&path)
+            .map(|h| h.eq_ignore_ascii_case(&expected))
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn move_file(src: &Path, dst: &Path) -> Result<()> {

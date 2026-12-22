@@ -1,3 +1,4 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -5,13 +6,64 @@ use std::time::Duration;
 use crate::error::{CoreError, Result};
 use crate::game::{GameId, GameKind, Region};
 
+const API_MAX_RETRIES: usize = 3;
+
 pub fn build_http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent("hoyo-launcher/0.1 (Linux)")
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
+        .read_timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(16)
+        .tcp_keepalive(Duration::from_secs(30))
         .build()?)
+}
+
+pub(crate) async fn get_json_with_retry<T: DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    query: &[(&str, &str)],
+) -> Result<T> {
+    let mut last_err = None;
+    for attempt in 0..API_MAX_RETRIES {
+        let mut req = client.get(url);
+        if !query.is_empty() {
+            req = req.query(query);
+        }
+        let (err, retryable) = match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    match resp.json::<T>().await {
+                        Ok(val) => return Ok(val),
+                        Err(e) => (CoreError::Http(e), true),
+                    }
+                } else {
+                    let retryable = status.is_server_error() || status == 429 || status == 408;
+                    (
+                        CoreError::Api {
+                            code: status.as_u16() as i64,
+                            message: format!("请求失败 ({status}): {url}"),
+                        },
+                        retryable,
+                    )
+                }
+            }
+            Err(e) => (CoreError::Http(e), true),
+        };
+
+        if !retryable || attempt + 1 >= API_MAX_RETRIES {
+            return Err(err);
+        }
+        tracing::warn!(
+            "API 请求失败（第 {}/{} 次），将重试: {url} ({err})",
+            attempt + 1,
+            API_MAX_RETRIES
+        );
+        last_err = Some(err);
+        tokio::time::sleep(Duration::from_millis(300 * (1 << attempt))).await;
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::Other(format!("请求失败: {url}"))))
 }
 
 /// 兼容 miHoYo JSON 中数字字段可能为字符串或整数的情况。
@@ -240,7 +292,7 @@ impl HypClient {
             region.hyp_launcher_id(),
             region.language_param()
         );
-        let env: HypEnvelope<GamesResp> = self.client.get(url).send().await?.json().await?;
+        let env: HypEnvelope<GamesResp> = get_json_with_retry(&self.client, &url, &[]).await?;
         Ok(env.into_data()?.games)
     }
 
@@ -251,7 +303,7 @@ impl HypClient {
             region.hyp_launcher_id(),
             region.language_param()
         );
-        let env: HypEnvelope<BasicInfoResp> = self.client.get(url).send().await?.json().await?;
+        let env: HypEnvelope<BasicInfoResp> = get_json_with_retry(&self.client, &url, &[]).await?;
         Ok(env.into_data()?.game_info_list)
     }
 
@@ -261,7 +313,7 @@ impl HypClient {
             region.hyp_api_base(),
             region.hyp_launcher_id()
         );
-        let env: HypEnvelope<ConfigsResp> = self.client.get(url).send().await?.json().await?;
+        let env: HypEnvelope<ConfigsResp> = get_json_with_retry(&self.client, &url, &[]).await?;
         Ok(env.into_data()?.launch_configs)
     }
 
@@ -271,7 +323,7 @@ impl HypClient {
             region.hyp_api_base(),
             region.hyp_launcher_id()
         );
-        let env: HypEnvelope<BranchesResp> = self.client.get(url).send().await?.json().await?;
+        let env: HypEnvelope<BranchesResp> = get_json_with_retry(&self.client, &url, &[]).await?;
         Ok(env.into_data()?.game_branches)
     }
 
@@ -281,7 +333,7 @@ impl HypClient {
             region.hyp_api_base(),
             region.hyp_launcher_id()
         );
-        let env: HypEnvelope<PackagesResp> = self.client.get(url).send().await?.json().await?;
+        let env: HypEnvelope<PackagesResp> = get_json_with_retry(&self.client, &url, &[]).await?;
         Ok(env.into_data()?.game_packages)
     }
 

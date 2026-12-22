@@ -536,11 +536,12 @@ fn build_ui(app: &adw::Application) {
                         (cur, cur.other())
                     }
                 };
-                let id = GameId::new(kind, from);
+                let from_id = GameId::new(kind, from);
+                let task_id = GameId::new(kind, to);
                 let gs = st.config.game_settings(kind);
                 let control = Arc::new(DownloadControl::new());
                 st.active_task = Some(ActiveTask {
-                    game_id: id,
+                    game_id: task_id,
                     label: format!("切换至{}", to.display_name()),
                     progress: TransferProgress {
                         phase: TaskPhase::SwitchingRegion,
@@ -554,13 +555,13 @@ fn build_ui(app: &adw::Application) {
                     control: control.clone(),
                     paused: false,
                 });
-                st.task_handles.insert(id, control.clone());
+                st.task_handles.insert(task_id, control.clone());
                 (
                     kind,
                     from,
                     to,
                     st.config.games_dir.clone(),
-                    st.config.resolve_game_dir(id),
+                    st.config.resolve_game_dir(from_id),
                     st.paths.state_dir.clone(),
                     gs.voice_langs,
                     st.config.download_concurrency,
@@ -571,7 +572,7 @@ fn build_ui(app: &adw::Application) {
             let client = ctx.http.clone();
             let tx = ctx.tx.clone();
             ctx.rt.spawn(async move {
-                let id = GameId::new(kind, from);
+                let id = GameId::new(kind, to);
                 let res = hoyo_core::downloader::region_switch::switch_region(
                     &client,
                     kind,
@@ -1213,11 +1214,14 @@ fn build_ui(app: &adw::Application) {
                             st.task_handles.remove(&game_id);
                         }
                         refresh_all();
-                        show_toast(if cancelled {
-                            error
+                        if cancelled {
+                            show_toast(error);
                         } else {
-                            format!("操作失败：{error}")
-                        });
+                            tracing::error!("任务失败 ({}): {error}", game_id.biz());
+                            let toast = adw::Toast::new(&format!("操作失败：{error}"));
+                            toast.set_timeout(8);
+                            toast_overlay.add_toast(toast);
+                        }
                     }
                     UiEvent::ProtonDownloadProgress {
                         downloaded,
