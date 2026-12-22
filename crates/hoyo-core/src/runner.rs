@@ -1,0 +1,237 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+
+use crate::config::{AppConfig, GpuMode};
+use crate::error::{CoreError, Result};
+use crate::game::GameId;
+use crate::gpu::{GpuInfo, discrete_gpu_env};
+
+/// 后续扩展点（如 MangoHud 帧率显示、原神解锁帧率等）可实现此 trait。
+pub trait LaunchHook: Send + Sync {
+    fn modify_launch(&self, game_id: GameId, spec: &mut LaunchSpec);
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchRequest<'a> {
+    pub game_id: GameId,
+    pub game_dir: &'a Path,
+    pub prefix_dir: &'a Path,
+    pub proton_path: &'a Path,
+    pub config: &'a AppConfig,
+    pub umu_path: Option<PathBuf>,
+    pub gamemode_path: Option<PathBuf>,
+    pub gpus: &'a [GpuInfo],
+    pub log_file: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub log_file: PathBuf,
+    pub using_gamemode: bool,
+    pub using_discrete_gpu: bool,
+}
+
+pub struct RunningGame {
+    pub game_id: GameId,
+    pub log_file: PathBuf,
+    child: Child,
+}
+
+impl RunningGame {
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        Ok(self.child.try_wait()?)
+    }
+
+    pub async fn wait(&mut self) -> Result<std::process::ExitStatus> {
+        Ok(self.child.wait().await?)
+    }
+
+    pub async fn kill(&mut self) -> Result<()> {
+        Ok(self.child.kill().await?)
+    }
+}
+
+pub fn detect_umu_run() -> Option<PathBuf> {
+    which::which("umu-run").ok()
+}
+
+pub fn detect_gamemoderun() -> Option<PathBuf> {
+    which::which("gamemoderun").ok()
+}
+
+/// 纯函数构造启动命令与环境变量，便于预览与单元测试。
+pub fn build_launch_spec(req: &LaunchRequest<'_>, hooks: &[&dyn LaunchHook]) -> Result<LaunchSpec> {
+    let meta = req.game_id.meta();
+    let exe_path = req.game_dir.join(meta.exe_name);
+    if !exe_path.is_file() {
+        return Err(CoreError::GameNotInstalled(exe_path));
+    }
+
+    let umu_path = req
+        .umu_path
+        .clone()
+        .or_else(|| which::which("umu-run").ok())
+        .ok_or(CoreError::UmuNotFound)?;
+
+    let gs = req.config.game_settings(req.game_id.kind);
+    let enable_gamemode = gs.gamemode_override.unwrap_or(req.config.enable_gamemode);
+    let gamemode_bin = if enable_gamemode {
+        req.gamemode_path
+            .clone()
+            .or_else(|| which::which("gamemoderun").ok())
+    } else {
+        None
+    };
+
+    let (program, mut args, using_gamemode) = if let Some(gm) = gamemode_bin {
+        (gm, vec![umu_path.to_string_lossy().into_owned()], true)
+    } else {
+        (umu_path, Vec::new(), false)
+    };
+
+    args.push(exe_path.to_string_lossy().into_owned());
+
+    // 绝区零 DX12 启动参数（Unity 引擎使用 -use-d3d12）。
+    let extra_tokens = split_args(&gs.extra_args);
+    if req.game_id.kind.supports_dx12()
+        && gs.zzz_dx12
+        && !extra_tokens.iter().any(|a| a == "-use-d3d12")
+    {
+        args.push("-use-d3d12".into());
+    }
+    args.extend(extra_tokens);
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PROTONPATH".into(),
+        req.proton_path.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "WINEPREFIX".into(),
+        req.prefix_dir.to_string_lossy().into_owned(),
+    );
+    env.insert("GAMEID".into(), meta.umu_game_id.into());
+    env.insert("STORE".into(), "none".into());
+    env.insert("PROTON_VERB".into(), "waitforexitandrun".into());
+
+    // 显式注入 dwproton 针对 miHoYo 游戏的通用修复环境变量，确保
+    // 国服原神 (YuanShen.exe)、星穹铁道及回退其他 Proton 时同样生效。
+    if gs.use_umu_steam {
+        env.insert("UMU_USE_STEAM".into(), "1".into());
+        env.insert("WINE_DISABLE_VULKAN_OPWR".into(), "1".into());
+    }
+
+    let gpu_mode = gs.gpu_override.unwrap_or(req.config.gpu_mode);
+    let mut using_discrete_gpu = false;
+    if gpu_mode == GpuMode::AutoDiscrete {
+        let gpu_env = discrete_gpu_env(req.gpus);
+        if !gpu_env.is_empty() {
+            using_discrete_gpu = true;
+            env.extend(gpu_env);
+        }
+    }
+
+    // 用户自定义环境变量放在最后，允许覆盖默认值。
+    for (k, v) in gs.extra_env {
+        if !k.trim().is_empty() {
+            env.insert(k, v);
+        }
+    }
+
+    let mut spec = LaunchSpec {
+        program,
+        args,
+        cwd: req.game_dir.to_path_buf(),
+        env,
+        log_file: req.log_file.clone(),
+        using_gamemode,
+        using_discrete_gpu,
+    };
+
+    for hook in hooks {
+        hook.modify_launch(req.game_id, &mut spec);
+    }
+
+    Ok(spec)
+}
+
+pub fn spawn_game(game_id: GameId, spec: &LaunchSpec) -> Result<RunningGame> {
+    if let Some(prefix) = spec.env.get("WINEPREFIX") {
+        std::fs::create_dir_all(prefix).map_err(|e| CoreError::io_path(prefix, e))?;
+    }
+    if let Some(parent) = spec.log_file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| CoreError::io_path(parent, e))?;
+    }
+
+    let log_out =
+        std::fs::File::create(&spec.log_file).map_err(|e| CoreError::io_path(&spec.log_file, e))?;
+    let log_err = log_out
+        .try_clone()
+        .map_err(|e| CoreError::io_path(&spec.log_file, e))?;
+
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .current_dir(&spec.cwd)
+        .envs(&spec.env)
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err))
+        .kill_on_drop(false);
+
+    let child = cmd.spawn()?;
+    Ok(RunningGame {
+        game_id,
+        log_file: spec.log_file.clone(),
+        child,
+    })
+}
+
+pub fn format_command_preview(spec: &LaunchSpec) -> String {
+    let mut parts = Vec::new();
+    for (k, v) in &spec.env {
+        parts.push(format!("{k}={v}"));
+    }
+    parts.push(spec.program.to_string_lossy().into_owned());
+    parts.extend(spec.args.iter().cloned());
+    parts.join(" ")
+}
+
+/// 轻量参数拆分（支持双引号与单引号，避免引入额外依赖）。
+pub fn split_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match (ch, quote) {
+            ('\\', Some('"')) | ('\\', None) => escaped = true,
+            ('"', None) | ('\'', None) => quote = Some(ch),
+            (q, Some(active)) if q == active => quote = None,
+            (c, None) if c.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            (c, _) => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}

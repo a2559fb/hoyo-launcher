@@ -1,0 +1,86 @@
+name: hoyo-launcher
+arch: ${PKG_ARCH}
+platform: linux
+version: ${VERSION}
+release: ${RELEASE}
+section: games
+priority: optional
+maintainer: Hoyo Launcher Maintainers <maintainers@example.invalid>
+description: |
+  Native Linux launcher for miHoYo games powered by dwproton and umu-launcher.
+  Supports Genshin Impact, Honkai: Star Rail, Zenless Zone Zero, and Honkai Impact 3rd
+  (CN & Global), streaming Sophon downloads, pre-downloads, merged region switching,
+  DX12 launch for ZZZ, automatic discrete GPU offload, and GameMode.
+homepage: https://github.com/a2559fb/hoyo-launcher
+license: GPL-3.0-or-later
+
+contents:
+  - src: dist/stage/hoyo-launcher
+    dst: /usr/bin/hoyo-launcher
+    file_info:
+      mode: 0755
+  - src: assets/hoyo-launcher.desktop
+    dst: /usr/share/applications/hoyo-launcher.desktop
+    file_info:
+      mode: 0644
+  - src: assets/icons/hoyo-launcher.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/hoyo-launcher.svg
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/hoyo-launcher/README.md
+    file_info:
+      mode: 0644
+  - src: docs/architecture.md
+    dst: /usr/share/doc/hoyo-launcher/architecture.md
+    file_info:
+      mode: 0644
+  - src: docs/usage.md
+    dst: /usr/share/doc/hoyo-launcher/usage.md
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libgtk-4-1
+      - libadwaita-1-0
+      - libzstd1
+      - liblzma5
+      - libssl3t64 | libssl3
+    recommends:
+      - gamemode
+      - p7zip-full
+    suggests:
+      - umu-launcher
+  rpm:
+    depends:
+      - gtk4
+      - libadwaita
+      - libzstd
+      - xz-libs
+      - openssl-libs
+    recommends:
+      - umu-launcher
+      - gamemode
+      - p7zip
+  archlinux:
+    depends:
+      - gtk4
+      - libadwaita
+      - zstd
+      - xz
+      - openssl
+      - umu-launcher
+    recommends:
+      - "dwproton-bin: 推荐的 miHoYo 游戏 Proton 兼容层"
+      - "gamemode: 启用 GameMode 性能加速"
+      - "7zip: 传统归档回退下载解压"
+
+deb:
+  compression: xz
+
+rpm:
+  group: Amusements/Games
+  summary: Native Linux launcher for miHoYo games
+  compression: zstd

@@ -1,0 +1,36 @@
+# Maintainer: Hoyo Launcher Maintainers <maintainers@example.invalid>
+pkgname=hoyo-launcher
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='基于 dwproton 与 umu-launcher 的 Linux 原生米哈游游戏聚合启动器'
+arch=('x86_64' 'aarch64')
+url='https://github.com/a2559fb/hoyo-launcher'
+license=('GPL-3.0-or-later')
+depends=('gtk4' 'libadwaita' 'zstd' 'xz' 'openssl' 'umu-launcher')
+makedepends=('cargo' 'pkgconf')
+optdepends=(
+    'dwproton-bin: 推荐的 miHoYo 游戏 Proton 兼容层'
+    'gamemode: 启用 GameMode 性能加速'
+    '7zip: 传统归档回退下载解压'
+)
+source=()
+sha256sums=()
+
+# 本地构建时直接指向仓库根目录，避免要求先打源码 tarball。
+_repo_root="${REPO_ROOT:-$(cd "${startdir}/../.." && pwd)}"
+
+build() {
+    cd "${_repo_root}"
+    export CARGO_TARGET_DIR="${srcdir}/target"
+    cargo build --release --locked --bin hoyo-launcher
+}
+
+package() {
+    cd "${_repo_root}"
+    install -Dm755 "${srcdir}/target/release/hoyo-launcher" "${pkgdir}/usr/bin/hoyo-launcher"
+    install -Dm644 assets/hoyo-launcher.desktop "${pkgdir}/usr/share/applications/hoyo-launcher.desktop"
+    install -Dm644 assets/icons/hoyo-launcher.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/hoyo-launcher.svg"
+    install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+    install -Dm644 docs/architecture.md "${pkgdir}/usr/share/doc/${pkgname}/architecture.md"
+    install -Dm644 docs/usage.md "${pkgdir}/usr/share/doc/${pkgname}/usage.md"
+}

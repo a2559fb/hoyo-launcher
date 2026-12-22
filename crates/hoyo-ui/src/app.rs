@@ -1,0 +1,1160 @@
+use gtk::prelude::*;
+use gtk4 as gtk;
+use libadwaita as adw;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use tokio::sync::Mutex as TokioMutex;
+
+use hoyo_core::api::{HttpClient, HypClient, build_http_client};
+use hoyo_core::downloader::{DownloadControl, TaskPhase, TransferProgress};
+use hoyo_core::{
+    AppConfig, CoreError, GameId, LaunchRequest, LauncherPaths, LocalInstall, ProtonResolution,
+    Region, RunningGame, StorageMode,
+};
+
+use crate::state::{ActiveTask, AppState, UiEvent};
+use crate::widgets::game_settings::{show_game_settings_dialog, show_log_dialog};
+use crate::widgets::game_view::{BannerMode, GameView, GameViewCallbacks, PrimaryAction};
+use crate::widgets::preferences::{pick_folder, show_preferences_dialog};
+use crate::widgets::sidebar::SidebarView;
+
+const APP_ID: &str = "io.github.hoyolauncher.HoyoLauncher";
+
+type UiViewsRef = Rc<RefCell<Option<(Rc<SidebarView>, Rc<GameView>)>>>;
+
+struct RuntimeCtx {
+    rt: tokio::runtime::Runtime,
+    http: HttpClient,
+    tx: async_channel::Sender<UiEvent>,
+    running: Arc<TokioMutex<BTreeMap<GameId, RunningGame>>>,
+}
+
+pub fn run() {
+    let app = adw::Application::builder().application_id(APP_ID).build();
+    app.connect_startup(|_| {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(include_str!("style.css"));
+        if let Some(display) = gtk::gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
+    app.connect_activate(build_ui);
+    app.run();
+}
+
+fn build_ui(app: &adw::Application) {
+    let paths = LauncherPaths::resolve();
+    let _ = paths.ensure_dirs();
+    let config = AppConfig::load(&paths).unwrap_or_else(|e| {
+        tracing::warn!("加载配置失败，使用默认值: {e}");
+        AppConfig::default_with_paths(&paths)
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("创建 Tokio 运行时失败");
+    let http = build_http_client().expect("创建 HTTP 客户端失败");
+    let (tx, rx) = async_channel::unbounded::<UiEvent>();
+    let ctx = Rc::new(RuntimeCtx {
+        rt,
+        http,
+        tx,
+        running: Arc::new(TokioMutex::new(BTreeMap::new())),
+    });
+
+    let state = Rc::new(RefCell::new(AppState::new(paths, config)));
+    let toast_overlay = adw::ToastOverlay::new();
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Hoyo Launcher")
+        .default_width(1100)
+        .default_height(700)
+        .content(&toast_overlay)
+        .build();
+
+    let ui_ref: UiViewsRef = Rc::new(RefCell::new(None));
+
+    let refresh_all: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let ui_ref = ui_ref.clone();
+        Rc::new(move || {
+            if let Some((ref sb, ref gv)) = *ui_ref.borrow() {
+                sb.refresh(&state);
+                gv.refresh(&state);
+            }
+        })
+    };
+
+    let show_toast: Rc<dyn Fn(String)> = {
+        let overlay = toast_overlay.clone();
+        Rc::new(move |msg| {
+            let toast = adw::Toast::new(&msg);
+            toast.set_timeout(4);
+            overlay.add_toast(toast);
+        })
+    };
+
+    let fetch_snapshots: Rc<dyn Fn()> = {
+        let ctx = ctx.clone();
+        Rc::new(move || {
+            for region in Region::ALL {
+                let region = *region;
+                let client = ctx.http.clone();
+                let tx = ctx.tx.clone();
+                ctx.rt.spawn(async move {
+                    let hyp = HypClient::new(client);
+                    match hyp.fetch_region_snapshot(region).await {
+                        Ok(snapshot) => {
+                            let _ = tx.send(UiEvent::SnapshotLoaded { region, snapshot }).await;
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(UiEvent::SnapshotFailed {
+                                    region,
+                                    error: e.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+        })
+    };
+
+    let start_download_dwproton: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let refresh_all = refresh_all.clone();
+        Rc::new(move || {
+            let (managed_root, client, tx) = {
+                let mut st = state.borrow_mut();
+                if st.proton_downloading {
+                    return;
+                }
+                st.proton_downloading = true;
+                (
+                    st.paths.runners_dir.clone(),
+                    ctx.http.clone(),
+                    ctx.tx.clone(),
+                )
+            };
+            refresh_all();
+            let control = Arc::new(DownloadControl::new());
+            ctx.rt.spawn(async move {
+                let res = hoyo_core::download_latest_dwproton(
+                    &client,
+                    &managed_root,
+                    &control,
+                    |dl, total, label| {
+                        let _ = tx.send_blocking(UiEvent::ProtonDownloadProgress {
+                            downloaded: dl,
+                            total,
+                            label: label.to_string(),
+                        });
+                    },
+                )
+                .await;
+                match res {
+                    Ok(install) => {
+                        let _ = tx.send(UiEvent::ProtonDownloadFinished(install)).await;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UiEvent::ProtonDownloadFailed(e.to_string())).await;
+                    }
+                }
+            });
+        })
+    };
+
+    let start_install_or_update: Rc<dyn Fn(GameId, bool)> = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let refresh_all = refresh_all.clone();
+        let show_toast = show_toast.clone();
+        Rc::new(move |id, is_verify| {
+            let (game_dir, state_dir, voices, conc, client, tx) = {
+                let mut st = state.borrow_mut();
+                if st.active_task.is_some() {
+                    drop(st);
+                    show_toast("已有任务进行中，请等待完成或取消".into());
+                    return;
+                }
+                let gs = st.config.game_settings(id.kind);
+                let control = Arc::new(DownloadControl::new());
+                let label = if is_verify {
+                    "校验与修复"
+                } else {
+                    "下载/更新"
+                };
+                st.active_task = Some(ActiveTask {
+                    game_id: id,
+                    label: label.into(),
+                    progress: TransferProgress {
+                        phase: TaskPhase::FetchingManifest,
+                        message: "正在连接资源服务器…".into(),
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        completed_items: 0,
+                        total_items: 0,
+                        speed_bps: 0.0,
+                    },
+                    control: control.clone(),
+                    paused: false,
+                });
+                st.task_handles.insert(id, control);
+                (
+                    st.config.resolve_game_dir(id),
+                    st.paths.state_dir.clone(),
+                    gs.voice_langs,
+                    st.config.download_concurrency,
+                    ctx.http.clone(),
+                    ctx.tx.clone(),
+                )
+            };
+            let control = state.borrow().task_handles.get(&id).cloned().unwrap();
+            refresh_all();
+
+            ctx.rt.spawn(async move {
+                let res = if is_verify {
+                    hoyo_core::downloader::sophon_engine::verify_and_repair(
+                        &client,
+                        id,
+                        &game_dir,
+                        &state_dir,
+                        &voices,
+                        conc,
+                        &control,
+                        |p| {
+                            let _ = tx.send_blocking(UiEvent::TaskProgress {
+                                game_id: id,
+                                progress: p,
+                            });
+                        },
+                    )
+                    .await
+                } else {
+                    match hoyo_core::downloader::sophon_engine::install_or_update(
+                        &client,
+                        id,
+                        &game_dir,
+                        &state_dir,
+                        &voices,
+                        conc,
+                        &control,
+                        |p| {
+                            let _ = tx.send_blocking(UiEvent::TaskProgress {
+                                game_id: id,
+                                progress: p,
+                            });
+                        },
+                    )
+                    .await
+                    {
+                        Ok(tag) => Ok(tag),
+                        Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+                        Err(sophon_err) => {
+                            tracing::warn!(
+                                "Sophon 下载失败，尝试回退 getGamePackages: {sophon_err}"
+                            );
+                            hoyo_core::downloader::archive_engine::install_from_packages(
+                                &client,
+                                id,
+                                &game_dir,
+                                &voices,
+                                &control,
+                                |p| {
+                                    let _ = tx.send_blocking(UiEvent::TaskProgress {
+                                        game_id: id,
+                                        progress: p,
+                                    });
+                                },
+                            )
+                            .await
+                        }
+                    }
+                };
+
+                match res {
+                    Ok(tag) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFinished {
+                                game_id: id,
+                                message: format!("{} 已就绪 (v{tag})", id.kind.display_name()),
+                                new_active_region: None,
+                            })
+                            .await;
+                    }
+                    Err(CoreError::Cancelled) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFailed {
+                                game_id: id,
+                                error: "任务已取消".into(),
+                                cancelled: true,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFailed {
+                                game_id: id,
+                                error: e.to_string(),
+                                cancelled: false,
+                            })
+                            .await;
+                    }
+                }
+            });
+        })
+    };
+
+    let start_predownload: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let refresh_all = refresh_all.clone();
+        let show_toast = show_toast.clone();
+        Rc::new(move || {
+            let (id, game_dir, voices, conc, control) = {
+                let mut st = state.borrow_mut();
+                if st.active_task.is_some() {
+                    drop(st);
+                    show_toast("已有任务进行中".into());
+                    return;
+                }
+                let id = st.current_game_id();
+                let gs = st.config.game_settings(id.kind);
+                let control = Arc::new(DownloadControl::new());
+                st.active_task = Some(ActiveTask {
+                    game_id: id,
+                    label: "预下载".into(),
+                    progress: TransferProgress {
+                        phase: TaskPhase::FetchingManifest,
+                        message: "正在获取预下载清单…".into(),
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        completed_items: 0,
+                        total_items: 0,
+                        speed_bps: 0.0,
+                    },
+                    control: control.clone(),
+                    paused: false,
+                });
+                st.task_handles.insert(id, control.clone());
+                (
+                    id,
+                    st.config.resolve_game_dir(id),
+                    gs.voice_langs,
+                    st.config.download_concurrency,
+                    control,
+                )
+            };
+            refresh_all();
+            let client = ctx.http.clone();
+            let tx = ctx.tx.clone();
+            ctx.rt.spawn(async move {
+                let res = hoyo_core::downloader::sophon_engine::predownload(
+                    &client,
+                    id,
+                    &game_dir,
+                    &voices,
+                    conc,
+                    &control,
+                    |p| {
+                        let _ = tx.send_blocking(UiEvent::TaskProgress {
+                            game_id: id,
+                            progress: p,
+                        });
+                    },
+                )
+                .await;
+                match res {
+                    Ok(meta) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFinished {
+                                game_id: id,
+                                message: format!("预下载完成 (v{})", meta.tag),
+                                new_active_region: None,
+                            })
+                            .await;
+                    }
+                    Err(CoreError::Cancelled) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFailed {
+                                game_id: id,
+                                error: "预下载已取消".into(),
+                                cancelled: true,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFailed {
+                                game_id: id,
+                                error: e.to_string(),
+                                cancelled: false,
+                            })
+                            .await;
+                    }
+                }
+            });
+        })
+    };
+
+    let start_apply_predownload: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let refresh_all = refresh_all.clone();
+        let show_toast = show_toast.clone();
+        Rc::new(move || {
+            let (id, game_dir, state_dir, conc, control) = {
+                let mut st = state.borrow_mut();
+                if st.active_task.is_some() {
+                    drop(st);
+                    show_toast("已有任务进行中".into());
+                    return;
+                }
+                let id = st.current_game_id();
+                let control = Arc::new(DownloadControl::new());
+                st.active_task = Some(ActiveTask {
+                    game_id: id,
+                    label: "应用预下载".into(),
+                    progress: TransferProgress {
+                        phase: TaskPhase::Applying,
+                        message: "正在应用预下载资源…".into(),
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        completed_items: 0,
+                        total_items: 0,
+                        speed_bps: 0.0,
+                    },
+                    control: control.clone(),
+                    paused: false,
+                });
+                st.task_handles.insert(id, control.clone());
+                (
+                    id,
+                    st.config.resolve_game_dir(id),
+                    st.paths.state_dir.clone(),
+                    st.config.download_concurrency,
+                    control,
+                )
+            };
+            refresh_all();
+            let client = ctx.http.clone();
+            let tx = ctx.tx.clone();
+            ctx.rt.spawn(async move {
+                let res = hoyo_core::downloader::sophon_engine::apply_predownload(
+                    &client,
+                    id,
+                    &game_dir,
+                    &state_dir,
+                    conc,
+                    &control,
+                    |p| {
+                        let _ = tx.send_blocking(UiEvent::TaskProgress {
+                            game_id: id,
+                            progress: p,
+                        });
+                    },
+                )
+                .await;
+                match res {
+                    Ok(tag) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFinished {
+                                game_id: id,
+                                message: format!("已应用预下载并更新至 v{tag}"),
+                                new_active_region: None,
+                            })
+                            .await;
+                    }
+                    Err(CoreError::Cancelled) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFailed {
+                                game_id: id,
+                                error: "已取消".into(),
+                                cancelled: true,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFailed {
+                                game_id: id,
+                                error: e.to_string(),
+                                cancelled: false,
+                            })
+                            .await;
+                    }
+                }
+            });
+        })
+    };
+
+    let start_region_switch: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let refresh_all = refresh_all.clone();
+        let show_toast = show_toast.clone();
+        Rc::new(move || {
+            let (kind, from, to, games_dir, game_dir, state_dir, voices, conc, control) = {
+                let mut st = state.borrow_mut();
+                let kind = st.selected_game;
+                if !kind.supports_region_switch() {
+                    drop(st);
+                    show_toast("崩坏3国服与国际服版本不同步，不支持一键切换".into());
+                    return;
+                }
+                if st.config.effective_storage_mode(kind) != StorageMode::Merged {
+                    drop(st);
+                    show_toast("请先在游戏设置中开启“合并储存”模式".into());
+                    return;
+                }
+                if st.active_task.is_some() {
+                    drop(st);
+                    show_toast("已有任务进行中".into());
+                    return;
+                }
+                let disk = st.merged_disk_region(kind);
+                let (from, to) = match disk {
+                    Some(dr) if dr != st.current_region(kind) => (dr, st.current_region(kind)),
+                    _ => {
+                        let cur = st.current_region(kind);
+                        (cur, cur.other())
+                    }
+                };
+                let id = GameId::new(kind, from);
+                let gs = st.config.game_settings(kind);
+                let control = Arc::new(DownloadControl::new());
+                st.active_task = Some(ActiveTask {
+                    game_id: id,
+                    label: format!("切换至{}", to.display_name()),
+                    progress: TransferProgress {
+                        phase: TaskPhase::SwitchingRegion,
+                        message: "正在检查双端版本与清单…".into(),
+                        downloaded_bytes: 0,
+                        total_bytes: 0,
+                        completed_items: 0,
+                        total_items: 0,
+                        speed_bps: 0.0,
+                    },
+                    control: control.clone(),
+                    paused: false,
+                });
+                st.task_handles.insert(id, control.clone());
+                (
+                    kind,
+                    from,
+                    to,
+                    st.config.games_dir.clone(),
+                    st.config.resolve_game_dir(id),
+                    st.paths.state_dir.clone(),
+                    gs.voice_langs,
+                    st.config.download_concurrency,
+                    control,
+                )
+            };
+            refresh_all();
+            let client = ctx.http.clone();
+            let tx = ctx.tx.clone();
+            ctx.rt.spawn(async move {
+                let id = GameId::new(kind, from);
+                let res = hoyo_core::downloader::region_switch::switch_region(
+                    &client,
+                    kind,
+                    from,
+                    to,
+                    &games_dir,
+                    &game_dir,
+                    &state_dir,
+                    &voices,
+                    conc,
+                    &control,
+                    |p| {
+                        let _ = tx.send_blocking(UiEvent::TaskProgress {
+                            game_id: id,
+                            progress: p,
+                        });
+                    },
+                )
+                .await;
+                match res {
+                    Ok(summary) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFinished {
+                                game_id: id,
+                                message: format!(
+                                    "已切换到{}（缓存复用 {}，补下 {}）",
+                                    to.display_name(),
+                                    summary.restored_from_cache,
+                                    summary.downloaded_files
+                                ),
+                                new_active_region: Some(to),
+                            })
+                            .await;
+                    }
+                    Err(CoreError::Cancelled) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFailed {
+                                game_id: id,
+                                error: "切换已取消".into(),
+                                cancelled: true,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(UiEvent::TaskFailed {
+                                game_id: id,
+                                error: e.to_string(),
+                                cancelled: false,
+                            })
+                            .await;
+                    }
+                }
+            });
+        })
+    };
+
+    let launch_current_game: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let show_toast = show_toast.clone();
+        let start_download_dwproton = start_download_dwproton.clone();
+        Rc::new(move || {
+            let launch_data = {
+                let st = state.borrow();
+                let id = st.current_game_id();
+                let game_dir = st.config.resolve_game_dir(id);
+                let prefix_dir = st.config.resolve_prefix_dir(id.kind);
+                let log_file = st
+                    .paths
+                    .logs_dir
+                    .join(format!("{}.log", id.meta().wine_log_name));
+                match st.resolve_proton_for(id.kind) {
+                    Ok(ProtonResolution::NeedsDownload) => {
+                        drop(st);
+                        show_toast("未找到本地 Proton，正在自动下载 dwproton…".into());
+                        start_download_dwproton();
+                        return;
+                    }
+                    Err(e) => {
+                        drop(st);
+                        show_toast(format!("Proton 配置错误：{e}"));
+                        return;
+                    }
+                    Ok(ProtonResolution::Found(proton)) => {
+                        let req = LaunchRequest {
+                            game_id: id,
+                            game_dir: &game_dir,
+                            prefix_dir: &prefix_dir,
+                            proton_path: &proton.path,
+                            config: &st.config,
+                            umu_path: st.umu_path.clone(),
+                            gamemode_path: st.gamemode_path.clone(),
+                            gpus: &st.gpus,
+                            log_file,
+                        };
+                        match hoyo_core::build_launch_spec(&req, &[]) {
+                            Ok(spec) => (id, spec),
+                            Err(e) => {
+                                drop(st);
+                                show_toast(format!("无法启动：{e}"));
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+
+            let (id, spec) = launch_data;
+            let preview = hoyo_core::format_command_preview(&spec);
+            tracing::info!("启动 {}: {preview}", id.biz());
+            let tx = ctx.tx.clone();
+            let running = ctx.running.clone();
+            ctx.rt.spawn(async move {
+                match hoyo_core::spawn_game(id, &spec) {
+                    Ok(child) => {
+                        let pid = child.id();
+                        running.lock().await.insert(id, child);
+                        let _ = tx.send(UiEvent::GameStarted { game_id: id, pid }).await;
+
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            let mut guard = running.lock().await;
+                            let Some(game) = guard.get_mut(&id) else {
+                                break;
+                            };
+                            match game.try_wait() {
+                                Ok(Some(status)) => {
+                                    guard.remove(&id);
+                                    let _ = tx
+                                        .send(UiEvent::GameExited {
+                                            game_id: id,
+                                            code: status.code(),
+                                        })
+                                        .await;
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    guard.remove(&id);
+                                    let _ = tx
+                                        .send(UiEvent::GameExited {
+                                            game_id: id,
+                                            code: None,
+                                        })
+                                        .await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(UiEvent::GameLaunchFailed {
+                                game_id: id,
+                                error: e.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            });
+        })
+    };
+
+    let stop_current_game: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        Rc::new(move || {
+            let id = state.borrow().current_game_id();
+            let running = ctx.running.clone();
+            ctx.rt.spawn(async move {
+                if let Some(mut game) = running.lock().await.remove(&id) {
+                    let _ = game.kill().await;
+                }
+            });
+        })
+    };
+
+    let import_dir_action: Rc<dyn Fn()> = {
+        let window = window.clone();
+        let state = state.clone();
+        let refresh_all = refresh_all.clone();
+        let show_toast = show_toast.clone();
+        Rc::new(move || {
+            let state = state.clone();
+            let refresh_all = refresh_all.clone();
+            let show_toast = show_toast.clone();
+            pick_folder(
+                &window,
+                "选择已有游戏安装目录",
+                move |path: PathBuf| {
+                    if let Some((probed_id, ver)) = LocalInstall::probe_any(&path) {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.selected_game = probed_id.kind;
+                            st.config.game_settings_mut(probed_id.kind).active_region =
+                                probed_id.region;
+                            st.config.set_custom_game_dir(probed_id, path.clone());
+                            st.save_config();
+                        }
+                        refresh_all();
+                        let vtxt = ver.map(|v| format!(" (v{v})")).unwrap_or_default();
+                        show_toast(format!(
+                            "已导入 {} {}{vtxt}",
+                            probed_id.kind.display_name(),
+                            probed_id.region.display_name()
+                        ));
+                    } else {
+                        let id = state.borrow().current_game_id();
+                        state.borrow_mut().config.set_custom_game_dir(id, path);
+                        state.borrow().save_config();
+                        refresh_all();
+                        show_toast("已关联目录（未识别到可执行文件，请确认路径）".into());
+                    }
+                },
+            );
+        })
+    };
+
+    let open_dir_action: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let show_toast = show_toast.clone();
+        Rc::new(move || {
+            let dir = {
+                let st = state.borrow();
+                st.config.resolve_game_dir(st.current_game_id())
+            };
+            if let Err(e) = std::process::Command::new("xdg-open").arg(&dir).spawn() {
+                show_toast(format!("无法打开目录：{e}"));
+            }
+        })
+    };
+
+    let open_log_action: Rc<dyn Fn()> = {
+        let window = window.clone();
+        let state = state.clone();
+        Rc::new(move || {
+            let (title, path) = {
+                let st = state.borrow();
+                let id = st.current_game_id();
+                (
+                    format!(
+                        "{}（{}）启动日志",
+                        id.kind.display_name(),
+                        id.region.display_name()
+                    ),
+                    st.paths
+                        .logs_dir
+                        .join(format!("{}.log", id.meta().wine_log_name)),
+                )
+            };
+            show_log_dialog(&window, &title, &path);
+        })
+    };
+
+    let open_prefs: Rc<dyn Fn()> = {
+        let window = window.clone();
+        let state = state.clone();
+        let refresh_all = refresh_all.clone();
+        let start_dl = start_download_dwproton.clone();
+        Rc::new(move || {
+            show_preferences_dialog(
+                &window,
+                state.clone(),
+                refresh_all.clone(),
+                start_dl.clone(),
+            );
+        })
+    };
+
+    let open_game_settings: Rc<dyn Fn()> = {
+        let window = window.clone();
+        let state = state.clone();
+        let refresh_all = refresh_all.clone();
+        let on_sw = start_region_switch.clone();
+        let on_log = open_log_action.clone();
+        Rc::new(move || {
+            let kind = state.borrow().selected_game;
+            show_game_settings_dialog(
+                &window,
+                state.clone(),
+                kind,
+                refresh_all.clone(),
+                on_sw.clone(),
+                on_log.clone(),
+            );
+        })
+    };
+
+    // 注册窗口 Action（供 Hero 更多菜单使用）
+    {
+        let act_verify = gtk::gio::SimpleAction::new("verify-repair", None);
+        let state_c = state.clone();
+        let start_iu = start_install_or_update.clone();
+        act_verify.connect_activate(move |_, _| {
+            let id = state_c.borrow().current_game_id();
+            start_iu(id, true);
+        });
+        window.add_action(&act_verify);
+
+        let act_import = gtk::gio::SimpleAction::new("import-dir", None);
+        let imp = import_dir_action.clone();
+        act_import.connect_activate(move |_, _| imp());
+        window.add_action(&act_import);
+
+        let act_open = gtk::gio::SimpleAction::new("open-dir", None);
+        let op = open_dir_action.clone();
+        act_open.connect_activate(move |_, _| op());
+        window.add_action(&act_open);
+
+        let act_log = gtk::gio::SimpleAction::new("open-log", None);
+        let ol = open_log_action.clone();
+        act_log.connect_activate(move |_, _| ol());
+        window.add_action(&act_log);
+    }
+
+    let sidebar = Rc::new(SidebarView::new(
+        {
+            let state = state.clone();
+            let refresh_all = refresh_all.clone();
+            Rc::new(move |kind| {
+                state.borrow_mut().selected_game = kind;
+                refresh_all();
+            })
+        },
+        open_prefs.clone(),
+    ));
+
+    let game_view = Rc::new(GameView::new(GameViewCallbacks {
+        on_region_change: {
+            let state = state.clone();
+            let refresh_all = refresh_all.clone();
+            Rc::new(move |region| {
+                {
+                    let mut st = state.borrow_mut();
+                    let kind = st.selected_game;
+                    st.config.game_settings_mut(kind).active_region = region;
+                    st.save_config();
+                }
+                refresh_all();
+            })
+        },
+        on_primary_action: {
+            let state = state.clone();
+            let launch = launch_current_game.clone();
+            let stop = stop_current_game.clone();
+            let install = start_install_or_update.clone();
+            let apply_pre = start_apply_predownload.clone();
+            let switch_reg = start_region_switch.clone();
+            Rc::new(move |action| match action {
+                PrimaryAction::Launch => launch(),
+                PrimaryAction::Stop => stop(),
+                PrimaryAction::Install | PrimaryAction::Update => {
+                    let id = state.borrow().current_game_id();
+                    install(id, false);
+                }
+                PrimaryAction::ApplyPredownload => apply_pre(),
+                PrimaryAction::SwitchToSelected => switch_reg(),
+                PrimaryAction::Busy => {}
+            })
+        },
+        on_predownload: start_predownload.clone(),
+        on_pause_resume: {
+            let state = state.clone();
+            let refresh_all = refresh_all.clone();
+            Rc::new(move || {
+                if let Some(ref mut task) = state.borrow_mut().active_task {
+                    if task.paused {
+                        task.control.resume();
+                        task.paused = false;
+                    } else {
+                        task.control.pause();
+                        task.paused = true;
+                    }
+                }
+                refresh_all();
+            })
+        },
+        on_cancel_task: {
+            let state = state.clone();
+            Rc::new(move || {
+                if let Some(ref task) = state.borrow().active_task {
+                    task.control.cancel();
+                }
+            })
+        },
+        on_banner_action: {
+            let ui_ref = ui_ref.clone();
+            let dl_proton = start_download_dwproton.clone();
+            let apply_pre = start_apply_predownload.clone();
+            Rc::new(move || {
+                let mode = ui_ref
+                    .borrow()
+                    .as_ref()
+                    .map(|(_, gv)| gv.current_banner_mode())
+                    .unwrap_or(BannerMode::None);
+                match mode {
+                    BannerMode::DownloadDwProton => dl_proton(),
+                    BannerMode::ApplyPredownload => apply_pre(),
+                    _ => {}
+                }
+            })
+        },
+        on_import_dir: import_dir_action,
+        on_switch_region: start_region_switch,
+        on_open_game_settings: open_game_settings,
+        on_refresh_metadata: {
+            let fetch = fetch_snapshots.clone();
+            let state = state.clone();
+            let refresh_all = refresh_all.clone();
+            let show_toast = show_toast.clone();
+            Rc::new(move || {
+                state.borrow_mut().rescan_env();
+                refresh_all();
+                fetch();
+                show_toast("正在刷新游戏版本与运行环境…".into());
+            })
+        },
+        on_toggle_dx12: {
+            let state = state.clone();
+            let refresh_all = refresh_all.clone();
+            Rc::new(move |enabled| {
+                {
+                    let mut st = state.borrow_mut();
+                    let kind = st.selected_game;
+                    st.config.game_settings_mut(kind).zzz_dx12 = enabled;
+                    st.save_config();
+                }
+                refresh_all();
+            })
+        },
+    }));
+
+    *ui_ref.borrow_mut() = Some((sidebar.clone(), game_view.clone()));
+
+    let split = adw::NavigationSplitView::new();
+    split.set_min_sidebar_width(220.0);
+    split.set_max_sidebar_width(280.0);
+    split.set_sidebar(Some(&sidebar.page));
+    split.set_content(Some(&game_view.page));
+    toast_overlay.set_child(Some(&split));
+
+    refresh_all();
+
+    // GTK 主线程事件泵
+    {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let refresh_all = refresh_all.clone();
+        let show_toast = show_toast.clone();
+        gtk::glib::MainContext::default().spawn_local(async move {
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    UiEvent::SnapshotLoaded { region, snapshot } => {
+                        let cache_jobs: Vec<(GameId, String, PathBuf)> = {
+                            let mut st = state.borrow_mut();
+                            let mut jobs = Vec::new();
+                            for (kind, url) in &snapshot.background_urls {
+                                let id = GameId::new(*kind, region);
+                                let dest = st
+                                    .paths
+                                    .image_cache_dir
+                                    .join(format!("{}_bg.img", id.biz()));
+                                if dest.is_file() {
+                                    st.cached_backgrounds.insert(id, dest);
+                                } else {
+                                    jobs.push((id, url.clone(), dest));
+                                }
+                            }
+                            st.snapshots.insert(region, snapshot);
+                            jobs
+                        };
+                        refresh_all();
+                        for (id, url, dest) in cache_jobs {
+                            let client = ctx.http.clone();
+                            let tx = ctx.tx.clone();
+                            ctx.rt.spawn(async move {
+                                if let Ok(resp) = client.get(&url).send().await
+                                    && resp.status().is_success()
+                                    && let Ok(bytes) = resp.bytes().await
+                                    && tokio::fs::write(&dest, &bytes).await.is_ok()
+                                {
+                                    let _ = tx.send(UiEvent::ImageReady { id, path: dest }).await;
+                                }
+                            });
+                        }
+                    }
+                    UiEvent::SnapshotFailed { region, error } => {
+                        tracing::warn!("拉取 {} 元数据失败: {error}", region.display_name());
+                        show_toast(format!(
+                            "无法获取{}在线信息（离线模式）",
+                            region.display_name()
+                        ));
+                    }
+                    UiEvent::ImageReady { id, path } => {
+                        state.borrow_mut().cached_backgrounds.insert(id, path);
+                        refresh_all();
+                    }
+                    UiEvent::TaskProgress { game_id, progress } => {
+                        if let Some(ref mut task) = state.borrow_mut().active_task
+                            && task.game_id == game_id
+                        {
+                            task.progress = progress;
+                        }
+                        refresh_all();
+                    }
+                    UiEvent::TaskFinished {
+                        game_id,
+                        message,
+                        new_active_region,
+                    } => {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.active_task = None;
+                            st.task_handles.remove(&game_id);
+                            if let Some(r) = new_active_region {
+                                st.config.game_settings_mut(game_id.kind).active_region = r;
+                                st.save_config();
+                            }
+                        }
+                        refresh_all();
+                        show_toast(message);
+                    }
+                    UiEvent::TaskFailed {
+                        game_id,
+                        error,
+                        cancelled,
+                    } => {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.active_task = None;
+                            st.task_handles.remove(&game_id);
+                        }
+                        refresh_all();
+                        show_toast(if cancelled {
+                            error
+                        } else {
+                            format!("操作失败：{error}")
+                        });
+                    }
+                    UiEvent::ProtonDownloadProgress {
+                        downloaded,
+                        total,
+                        label,
+                    } => {
+                        let _ = (downloaded, total, label);
+                    }
+                    UiEvent::ProtonDownloadFinished(install) => {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.proton_downloading = false;
+                            st.rescan_env();
+                        }
+                        refresh_all();
+                        show_toast(format!("已下载 {}", install.display_name));
+                    }
+                    UiEvent::ProtonDownloadFailed(error) => {
+                        state.borrow_mut().proton_downloading = false;
+                        refresh_all();
+                        show_toast(format!("下载 dwproton 失败：{error}"));
+                    }
+                    UiEvent::GameStarted { game_id, pid } => {
+                        tracing::info!("{} 已启动 (pid={pid:?})", game_id.biz());
+                        state.borrow_mut().running_games.insert(game_id);
+                        refresh_all();
+                    }
+                    UiEvent::GameExited { game_id, code } => {
+                        tracing::info!("{} 已退出 (code={code:?})", game_id.biz());
+                        state.borrow_mut().running_games.remove(&game_id);
+                        refresh_all();
+                        if let Some(c) = code
+                            && c != 0
+                        {
+                            show_toast(format!(
+                                "{} 异常退出 (code={c})，可查看启动日志",
+                                game_id.kind.display_name()
+                            ));
+                        }
+                    }
+                    UiEvent::GameLaunchFailed { game_id, error } => {
+                        state.borrow_mut().running_games.remove(&game_id);
+                        refresh_all();
+                        show_toast(format!("启动失败：{error}"));
+                    }
+                }
+            }
+        });
+    }
+
+    window.present();
+    fetch_snapshots();
+}

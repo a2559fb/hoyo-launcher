@@ -1,0 +1,19 @@
+[package]
+name = "hoyo-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hoyo-launcher"
+path = "src/main.rs"
+
+[dependencies]
+hoyo-core.workspace = true
+gtk4.workspace = true
+libadwaita.workspace = true
+async-channel.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

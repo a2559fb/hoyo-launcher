@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hoyo Launcher
+Name[zh_CN]=米哈游聚合启动器
+Comment=Native Linux launcher for miHoYo games powered by dwproton and umu-launcher
+Comment[zh_CN]=基于 dwproton 与 umu-launcher 的 Linux 原生米哈游游戏聚合启动器
+Exec=hoyo-launcher
+Icon=hoyo-launcher
+Terminal=false
+Categories=Game;
+StartupNotify=true

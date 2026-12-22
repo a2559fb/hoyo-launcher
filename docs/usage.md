@@ -1,0 +1,48 @@
+# 日常使用指南
+
+## 目录结构（默认）
+
+- 配置文件：`~/.config/hoyo-launcher/config.toml`
+- 游戏下载目录：`~/Games/HoyoLauncher/games`
+  - 独立模式：`GenshinImpact-CN` / `GenshinImpact-Global`、`StarRail-CN` / `StarRail-Global`、`ZenlessZoneZero-CN` / `ZenlessZoneZero-Global`、`HonkaiImpact3rd-CN` / `HonkaiImpact3rd-Global`
+  - 合并模式：`GenshinImpact`、`StarRail`、`ZenlessZoneZero`（缓存位于同级 `.region_cache/`）
+- Wine Prefix 目录：`~/Games/HoyoLauncher/prefixes`（默认按游戏名隔离，如 `GenshinImpact`、`StarRail`）
+- 受管 dwproton：`~/.local/share/hoyo-launcher/runners`
+- 下载断点状态：`~/.local/share/hoyo-launcher/state`
+- 图片缓存：`~/.cache/hoyo-launcher/images`
+- 启动日志：`~/.local/state/hoyo-launcher/logs/<biz>.log`
+
+所有游戏目录和 Prefix 根目录都可以在「全局设置 → 常规与目录」中修改。
+
+## 导入已有游戏
+
+不需要重新下载已有游戏：
+
+1. 在右上角 `⋮` 菜单点击「导入已有游戏目录…」，或在单游戏设置中点击「导入/指定…」。
+2. 选中包含游戏可执行文件（如 `YuanShen.exe`、`GenshinImpact.exe`、`StarRail.exe`、`ZenlessZoneZero.exe`、`BH3.exe`）的目录。
+3. 启动器会自动识别游戏类型、区服和 `config.ini` 中的版本号。
+
+## 使用国服 / 国际服一键切换
+
+仅适用于原神、崩坏：星穹铁道、绝区零：
+
+1. 打开「当前游戏设置 → 存储与区服」。
+2. 将存储模式改为「合并储存（支持一键切换）」。
+3. 点击「切到国际服」或「切到国服」。首次切换会补下少量差异文件；再次来回切换会优先复用 `.region_cache` 中的缓存文件。
+
+如果双端正处于版本维护窗口导致版本号不一致，启动器会提示并暂停切换。
+
+## 预下载
+
+当官方开启新版本预下载时，主页面「启动游戏」旁会出现「预下载 vX.Y.Z」按钮。下载内容暂存在游戏目录内的 `.predownload/` 中，不会影响当前版本正常游玩。正式服更新后，主按钮会变为「应用预下载」，点击即可快速完成更新。
+
+## 绝区零开启 DirectX 12
+
+在左侧选中绝区零后，主页面会直接显示「启用 DirectX 12 模式」开关。开启后会附加 `-use-d3d12` 启动参数，由 VKD3D-Proton 转译执行。
+
+## 常见排障
+
+- **提示未检测到 umu-run**：安装系统包 `umu-launcher`（Arch Linux：`sudo pacman -S umu-launcher` 或对应 AUR 包），然后点击右上角刷新按钮。
+- **游戏异常退出**：在右上角 `⋮` 菜单点击「查看启动日志」，可直接查看对应的 `umu-run` / Proton 输出。
+- **多卡笔记本想强制走默认显卡**：在全局设置或单游戏设置中将「显卡策略」改为「跟随系统默认」。
+- **需要排查运行环境**：可在终端运行 `hoyo-launcher --print-env` 和 `hoyo-launcher --check-api`。

@@ -1,0 +1,66 @@
+.hero-card {
+    border-radius: 16px;
+    background-color: @card_bg_color;
+    box-shadow: 0 2px 10px alpha(black, 0.14);
+}
+
+.hero-scrim {
+    border-radius: 16px;
+    background-image: linear-gradient(
+        to top,
+        alpha(black, 0.82) 0%,
+        alpha(black, 0.42) 48%,
+        alpha(black, 0.08) 100%
+    );
+}
+
+.hero-title {
+    color: white;
+    font-size: 28px;
+    font-weight: 800;
+    text-shadow: 0 1px 4px alpha(black, 0.5);
+}
+
+.hero-subtitle {
+    color: alpha(white, 0.88);
+    font-size: 13px;
+    text-shadow: 0 1px 3px alpha(black, 0.5);
+}
+
+.hero-badge {
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    background-color: alpha(white, 0.22);
+    color: white;
+}
+
+.hero-badge-accent {
+    background-color: alpha(@accent_bg_color, 0.92);
+    color: @accent_fg_color;
+}
+
+.hero-secondary-btn {
+    background-color: alpha(white, 0.2);
+    color: white;
+}
+
+.hero-secondary-btn:hover {
+    background-color: alpha(white, 0.3);
+}
+
+.sidebar-footer {
+    border-top: 1px solid @borders;
+    padding: 6px 8px;
+}
+
+.sidebar-settings-btn {
+    padding: 8px 10px;
+    border-radius: 8px;
+}
+
+.progress-card {
+    border-radius: 12px;
+    padding: 14px 16px;
+}
