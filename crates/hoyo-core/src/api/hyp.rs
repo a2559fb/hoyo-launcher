@@ -302,57 +302,15 @@ impl HypClient {
             .ok_or_else(|| CoreError::RemoteNotFound(format!("未找到 {} 的包信息", meta.biz)))
     }
 
-    /// 并发拉取单个区服的分支、包与背景图信息（按 hyp_game_id 精确匹配）。
+    /// 拉取单个区服的版本分支信息（按 hyp_game_id 精确匹配）。
     pub async fn fetch_region_snapshot(&self, region: Region) -> Result<RegionSnapshot> {
-        let (branches_res, basic_res, games_res) = tokio::join!(
-            self.get_game_branches(region),
-            self.get_all_basic_info(region),
-            self.get_games(region),
-        );
-
-        let branches = branches_res?;
+        let branches = self.get_game_branches(region).await?;
         let mut snap = RegionSnapshot::default();
 
         for kind in GameKind::ALL {
             let meta = GameId::new(*kind, region).meta();
             if let Some(br) = branches.iter().find(|b| b.game.id == meta.hyp_game_id) {
                 snap.branches.insert(*kind, br.clone());
-            }
-        }
-
-        if let Ok(infos) = basic_res {
-            for kind in GameKind::ALL {
-                let meta = GameId::new(*kind, region).meta();
-                if let Some(info) = infos.iter().find(|i| i.game.id == meta.hyp_game_id) {
-                    if let Some(url) = info.background_url() {
-                        snap.background_urls.insert(*kind, url.to_string());
-                    }
-                    if let Some(url) = info.icon_url() {
-                        snap.icon_urls.insert(*kind, url.to_string());
-                    }
-                }
-            }
-        }
-
-        if let Ok(games) = games_res {
-            for kind in GameKind::ALL {
-                let meta = GameId::new(*kind, region).meta();
-                if let Some(g) = games.iter().find(|g| g.id == meta.hyp_game_id)
-                    && let Some(display) = &g.display
-                {
-                    if !snap.background_urls.contains_key(kind)
-                        && let Some(bg) = &display.background
-                        && !bg.url.is_empty()
-                    {
-                        snap.background_urls.insert(*kind, bg.url.clone());
-                    }
-                    if !snap.icon_urls.contains_key(kind)
-                        && let Some(ic) = &display.icon
-                        && !ic.url.is_empty()
-                    {
-                        snap.icon_urls.insert(*kind, ic.url.clone());
-                    }
-                }
             }
         }
 

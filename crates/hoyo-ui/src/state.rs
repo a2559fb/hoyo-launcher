@@ -21,6 +21,13 @@ pub struct ActiveTask {
 }
 
 #[derive(Debug, Clone)]
+pub struct DecodedImage {
+    pub width: i32,
+    pub height: i32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub enum UiEvent {
     SnapshotLoaded {
         region: Region,
@@ -31,8 +38,8 @@ pub enum UiEvent {
         error: String,
     },
     ImageReady {
-        id: GameId,
-        path: PathBuf,
+        kind: GameKind,
+        image: DecodedImage,
     },
     TaskProgress {
         game_id: GameId,
@@ -89,7 +96,7 @@ pub struct AppState {
     pub gamemode_path: Option<PathBuf>,
     pub protons: Vec<ProtonInstall>,
     pub snapshots: BTreeMap<Region, RegionSnapshot>,
-    pub cached_backgrounds: BTreeMap<GameId, PathBuf>,
+    pub cached_backgrounds: BTreeMap<GameKind, gtk4::gdk::Texture>,
     pub active_task: Option<ActiveTask>,
     pub proton_downloading: bool,
     pub running_games: BTreeSet<GameId>,

@@ -18,7 +18,16 @@ pub struct SidebarView {
 impl SidebarView {
     pub fn new(on_select: Rc<dyn Fn(GameKind)>, on_open_prefs: Rc<dyn Fn()>) -> Self {
         let header = adw::HeaderBar::new();
-        header.set_title_widget(Some(&adw::WindowTitle::new("米哈游启动器", "Linux 原生版")));
+        header.set_title_widget(Some(&adw::WindowTitle::new("米哈游启动器", "")));
+
+        let primary_menu = gtk::gio::Menu::new();
+        primary_menu.append(Some("全局设置"), Some("win.preferences"));
+        primary_menu.append(Some("关于 HoYo Launcher"), Some("win.about"));
+        let menu_btn = gtk::MenuButton::new();
+        menu_btn.set_icon_name("open-menu-symbolic");
+        menu_btn.set_tooltip_text(Some("主菜单"));
+        menu_btn.set_menu_model(Some(&primary_menu));
+        header.pack_end(&menu_btn);
 
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::Single);

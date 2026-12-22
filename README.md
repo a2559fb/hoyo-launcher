@@ -1,4 +1,4 @@
-# Hoyo Launcher
+# HoYo Launcher
 
 面向 Linux 的原生 miHoYo 游戏聚合启动器，使用 Rust + GTK4 / libadwaita 编写，基于 `dwproton` + `umu-launcher` 方案运行。
 

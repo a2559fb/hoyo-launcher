@@ -1,4 +1,4 @@
-# Maintainer: Hoyo Launcher Maintainers <maintainers@example.invalid>
+# Maintainer: HoYo Launcher Maintainers <maintainers@example.invalid>
 pkgname=hoyo-launcher
 pkgver=0.1.0
 pkgrel=1
@@ -33,4 +33,5 @@ package() {
     install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
     install -Dm644 docs/architecture.md "${pkgdir}/usr/share/doc/${pkgname}/architecture.md"
     install -Dm644 docs/usage.md "${pkgdir}/usr/share/doc/${pkgname}/usage.md"
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

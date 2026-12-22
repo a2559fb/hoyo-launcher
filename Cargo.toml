@@ -33,5 +33,6 @@ which = "7"
 async-channel = "2"
 gtk4 = { version = "0.10", features = ["v4_14"] }
 libadwaita = { version = "0.8", features = ["v1_6"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 tempfile = "3"
 hoyo-core = { path = "crates/hoyo-core" }

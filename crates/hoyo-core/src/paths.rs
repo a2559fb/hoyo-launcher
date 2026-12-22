@@ -26,7 +26,7 @@ impl LauncherPaths {
 
         let data_dir = data_base.join(Self::APP_DIR);
         let cache_dir = cache_base.join(Self::APP_DIR);
-        let games_root = home.join("Games").join("HoyoLauncher");
+        let games_root = home.join("Games").join("HoYoLauncher");
 
         Self {
             config_file: config_base.join(Self::APP_DIR).join("config.toml"),

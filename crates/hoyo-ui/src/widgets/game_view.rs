@@ -134,20 +134,20 @@ impl GameView {
         let hero_overlay = gtk::Overlay::new();
         hero_overlay.set_overflow(gtk::Overflow::Hidden);
         hero_overlay.add_css_class("hero-card");
-        hero_overlay.set_size_request(-1, 300);
 
+        // 用固定高度占位作为 Overlay 主子节点，避免高分原图撑高卡片。
+        let hero_spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        hero_spacer.set_size_request(-1, 300);
+        hero_spacer.set_hexpand(true);
+        hero_overlay.set_child(Some(&hero_spacer));
+
+        // 暗角渐变已烘焙进纹理像素中，仅保留单一图层以兼顾原生清晰度与无亮边圆角裁剪。
         let hero_picture = gtk::Picture::new();
         hero_picture.set_content_fit(gtk::ContentFit::Cover);
         hero_picture.set_can_shrink(true);
         hero_picture.set_hexpand(true);
         hero_picture.set_vexpand(true);
-        hero_overlay.set_child(Some(&hero_picture));
-
-        let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        scrim.add_css_class("hero-scrim");
-        scrim.set_hexpand(true);
-        scrim.set_vexpand(true);
-        hero_overlay.add_overlay(&scrim);
+        hero_overlay.add_overlay(&hero_picture);
 
         let hero_content = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         hero_content.set_valign(gtk::Align::End);
@@ -443,8 +443,8 @@ impl GameView {
                 (true, StorageMode::Separate) => "独立目录",
             });
 
-        if let Some(bg_path) = st.cached_backgrounds.get(&id) {
-            self.hero_picture.set_filename(Some(bg_path));
+        if let Some(texture) = st.cached_backgrounds.get(&kind) {
+            self.hero_picture.set_paintable(Some(texture));
         } else {
             self.hero_picture.set_paintable(gtk::gdk::Paintable::NONE);
         }

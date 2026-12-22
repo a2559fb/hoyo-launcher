@@ -11,17 +11,21 @@ use tokio::sync::Mutex as TokioMutex;
 use hoyo_core::api::{HttpClient, HypClient, build_http_client};
 use hoyo_core::downloader::{DownloadControl, TaskPhase, TransferProgress};
 use hoyo_core::{
-    AppConfig, CoreError, GameId, LaunchRequest, LauncherPaths, LocalInstall, ProtonResolution,
-    Region, RunningGame, StorageMode, WinecfgRequest,
+    AppConfig, CoreError, GameId, GameKind, LaunchRequest, LauncherPaths, LocalInstall,
+    ProtonResolution, Region, RunningGame, StorageMode, WinecfgRequest,
 };
 
-use crate::state::{ActiveTask, AppState, UiEvent};
+use crate::state::{ActiveTask, AppState, DecodedImage, UiEvent};
 use crate::widgets::game_settings::{show_game_settings_dialog, show_log_dialog};
 use crate::widgets::game_view::{BannerMode, GameView, GameViewCallbacks, PrimaryAction};
 use crate::widgets::preferences::{pick_folder, show_preferences_dialog};
 use crate::widgets::sidebar::SidebarView;
 
-const APP_ID: &str = "io.github.hoyolauncher.HoyoLauncher";
+const APP_ID: &str = "io.github.hoyolauncher.HoYoLauncher";
+const APP_ICON_NAME: &str = "hoyo-launcher";
+const REPO_URL: &str = "https://github.com/a2559fb/hoyo-launcher";
+const ISSUES_URL: &str = "https://github.com/a2559fb/hoyo-launcher/issues";
+const EMBEDDED_ICON_SVG: &str = include_str!("../../../assets/icons/hoyo-launcher.svg");
 
 type UiViewsRef = Rc<RefCell<Option<(Rc<SidebarView>, Rc<GameView>)>>>;
 
@@ -43,6 +47,7 @@ pub fn run() {
                 &provider,
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
+            register_embedded_icon(&display);
         }
     });
     app.connect_activate(build_ui);
@@ -74,7 +79,8 @@ fn build_ui(app: &adw::Application) {
     let toast_overlay = adw::ToastOverlay::new();
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("Hoyo Launcher")
+        .title("HoYo Launcher")
+        .icon_name(APP_ICON_NAME)
         .default_width(1100)
         .default_height(700)
         .content(&toast_overlay)
@@ -978,6 +984,16 @@ fn build_ui(app: &adw::Application) {
         let ol = open_log_action.clone();
         act_log.connect_activate(move |_, _| ol());
         window.add_action(&act_log);
+
+        let act_prefs = gtk::gio::SimpleAction::new("preferences", None);
+        let op_prefs = open_prefs.clone();
+        act_prefs.connect_activate(move |_, _| op_prefs());
+        window.add_action(&act_prefs);
+
+        let act_about = gtk::gio::SimpleAction::new("about", None);
+        let about_parent = window.clone();
+        act_about.connect_activate(move |_, _| show_about_dialog(&about_parent));
+        window.add_action(&act_about);
     }
 
     let sidebar = Rc::new(SidebarView::new(
@@ -1109,48 +1125,34 @@ fn build_ui(app: &adw::Application) {
 
     refresh_all();
 
+    // 启动时在后台解码 4 张内置经典官方宣传图（无网络依赖）。
+    for kind in GameKind::ALL {
+        let kind = *kind;
+        let tx = ctx.tx.clone();
+        ctx.rt.spawn(async move {
+            let decoded = tokio::task::spawn_blocking(move || {
+                decode_background_image(embedded_background_bytes(kind))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(image) = decoded {
+                let _ = tx.send(UiEvent::ImageReady { kind, image }).await;
+            }
+        });
+    }
+
     // GTK 主线程事件泵
     {
         let state = state.clone();
-        let ctx = ctx.clone();
         let refresh_all = refresh_all.clone();
         let show_toast = show_toast.clone();
         gtk::glib::MainContext::default().spawn_local(async move {
             while let Ok(ev) = rx.recv().await {
                 match ev {
                     UiEvent::SnapshotLoaded { region, snapshot } => {
-                        let cache_jobs: Vec<(GameId, String, PathBuf)> = {
-                            let mut st = state.borrow_mut();
-                            let mut jobs = Vec::new();
-                            for (kind, url) in &snapshot.background_urls {
-                                let id = GameId::new(*kind, region);
-                                let dest = st
-                                    .paths
-                                    .image_cache_dir
-                                    .join(format!("{}_bg.img", id.biz()));
-                                if dest.is_file() {
-                                    st.cached_backgrounds.insert(id, dest);
-                                } else {
-                                    jobs.push((id, url.clone(), dest));
-                                }
-                            }
-                            st.snapshots.insert(region, snapshot);
-                            jobs
-                        };
+                        state.borrow_mut().snapshots.insert(region, snapshot);
                         refresh_all();
-                        for (id, url, dest) in cache_jobs {
-                            let client = ctx.http.clone();
-                            let tx = ctx.tx.clone();
-                            ctx.rt.spawn(async move {
-                                if let Ok(resp) = client.get(&url).send().await
-                                    && resp.status().is_success()
-                                    && let Ok(bytes) = resp.bytes().await
-                                    && tokio::fs::write(&dest, &bytes).await.is_ok()
-                                {
-                                    let _ = tx.send(UiEvent::ImageReady { id, path: dest }).await;
-                                }
-                            });
-                        }
                     }
                     UiEvent::SnapshotFailed { region, error } => {
                         tracing::warn!("拉取 {} 元数据失败: {error}", region.display_name());
@@ -1159,8 +1161,20 @@ fn build_ui(app: &adw::Application) {
                             region.display_name()
                         ));
                     }
-                    UiEvent::ImageReady { id, path } => {
-                        state.borrow_mut().cached_backgrounds.insert(id, path);
+                    UiEvent::ImageReady { kind, image } => {
+                        let stride = (image.width as usize) * 4;
+                        let bytes = gtk::glib::Bytes::from_owned(image.rgba);
+                        let texture = gtk::gdk::MemoryTexture::new(
+                            image.width,
+                            image.height,
+                            gtk::gdk::MemoryFormat::R8g8b8a8,
+                            &bytes,
+                            stride,
+                        );
+                        state
+                            .borrow_mut()
+                            .cached_backgrounds
+                            .insert(kind, texture.upcast());
                         refresh_all();
                     }
                     UiEvent::TaskProgress { game_id, progress } => {
@@ -1293,4 +1307,84 @@ fn build_ui(app: &adw::Application) {
 
     window.present();
     fetch_snapshots();
+}
+
+fn register_embedded_icon(display: &gtk::gdk::Display) {
+    let icon_root = LauncherPaths::resolve().cache_dir.join("icons");
+    let svg_path = icon_root.join("hicolor/scalable/apps/hoyo-launcher.svg");
+    if let Some(parent) = svg_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&svg_path, EMBEDDED_ICON_SVG);
+    let theme = gtk::IconTheme::for_display(display);
+    theme.add_search_path(&icon_root);
+}
+
+fn show_about_dialog(parent: &adw::ApplicationWindow) {
+    use libadwaita::prelude::AdwDialogExt;
+
+    let dialog = adw::AboutDialog::builder()
+        .application_name("HoYo Launcher")
+        .application_icon(APP_ICON_NAME)
+        .version(env!("CARGO_PKG_VERSION"))
+        .developer_name("a2559fb")
+        .copyright("© 2026 a2559fb")
+        .comments("基于 dwproton 与 umu-launcher 的 Linux 原生米哈游游戏聚合启动器")
+        .website(REPO_URL)
+        .issue_url(ISSUES_URL)
+        .license_type(gtk::License::Gpl30)
+        .build();
+    dialog.add_legal_section(
+        "非官方项目与第三方素材声明",
+        Some("游戏名称、商标及相关美术素材版权归上海米哈游网络科技股份有限公司 / COGNOSPHERE PTE. LTD.（HoYoverse）所有。"),
+        gtk::License::Custom,
+        Some("HoYo Launcher 是独立的第三方开源项目，与米哈游 / HoYoverse 没有任何官方关联或赞助关系。本项目内置的游戏宣传图仅用于启动器界面展示。"),
+    );
+    dialog.add_link("GitHub 仓库", REPO_URL);
+    dialog.present(Some(parent));
+}
+
+fn embedded_background_bytes(kind: GameKind) -> &'static [u8] {
+    match kind {
+        GameKind::Genshin => include_bytes!("../../../assets/backgrounds/genshin.jpg"),
+        GameKind::StarRail => include_bytes!("../../../assets/backgrounds/starrail.jpg"),
+        GameKind::Zzz => include_bytes!("../../../assets/backgrounds/zzz.jpg"),
+        GameKind::Honkai3 => include_bytes!("../../../assets/backgrounds/honkai3.jpg"),
+    }
+}
+
+fn hero_scrim_alpha(t: f32) -> f32 {
+    if t <= 0.14 {
+        0.84 - 0.04 * (t / 0.14)
+    } else if t <= 0.52 {
+        0.80 - 0.38 * ((t - 0.14) / 0.38)
+    } else {
+        0.42 - 0.34 * ((t - 0.52) / 0.48)
+    }
+}
+
+fn decode_background_image(bytes: &[u8]) -> Option<DecodedImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let mut rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    // 直接将暗角渐变烘焙进纹理，避免 GTK 分数缩放下多层圆角叠加产生亮边，同时保留 Picture 原生清晰度。
+    let denom = (height.saturating_sub(1)).max(1) as f32;
+    let raw = rgba.as_mut();
+    let row_bytes = (width as usize) * 4;
+    for y in 0..height as usize {
+        let t = 1.0 - (y as f32) / denom;
+        let keep = 1.0 - hero_scrim_alpha(t);
+        let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact_mut(4) {
+            px[0] = (px[0] as f32 * keep).round() as u8;
+            px[1] = (px[1] as f32 * keep).round() as u8;
+            px[2] = (px[2] as f32 * keep).round() as u8;
+            px[3] = 255;
+        }
+    }
+    Some(DecodedImage {
+        width: width as i32,
+        height: height as i32,
+        rgba: rgba.into_raw(),
+    })
 }

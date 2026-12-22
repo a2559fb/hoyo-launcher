@@ -235,9 +235,8 @@ fn check_api() {
                         .as_ref()
                         .map(|b| b.tag.as_str())
                         .unwrap_or("-");
-                    let bg = snap.background_urls.contains_key(kind);
                     println!(
-                        "  {} ({}): main={main}, pre={pre}, bg={bg}",
+                        "  {} ({}): main={main}, pre={pre}",
                         kind.display_name(),
                         br.game.biz
                     );

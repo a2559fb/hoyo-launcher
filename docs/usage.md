@@ -3,13 +3,12 @@
 ## 目录结构（默认）
 
 - 配置文件：`~/.config/hoyo-launcher/config.toml`
-- 游戏下载目录：`~/Games/HoyoLauncher/games`
+- 游戏下载目录：`~/Games/HoYoLauncher/games`
   - 独立模式：`GenshinImpact-CN` / `GenshinImpact-Global`、`StarRail-CN` / `StarRail-Global`、`ZenlessZoneZero-CN` / `ZenlessZoneZero-Global`、`HonkaiImpact3rd-CN` / `HonkaiImpact3rd-Global`
   - 合并模式：`GenshinImpact`、`StarRail`、`ZenlessZoneZero`（缓存位于同级 `.region_cache/`）
-- Wine Prefix 目录：`~/Games/HoyoLauncher/prefixes`（默认按游戏名隔离，如 `GenshinImpact`、`StarRail`）
+- Wine Prefix 目录：`~/Games/HoYoLauncher/prefixes`（默认按游戏名隔离，如 `GenshinImpact`、`StarRail`）
 - 受管 dwproton：`~/.local/share/hoyo-launcher/runners`
 - 下载断点状态：`~/.local/share/hoyo-launcher/state`
-- 图片缓存：`~/.cache/hoyo-launcher/images`
 - 启动日志：`~/.local/state/hoyo-launcher/logs/<biz>.log`
 - winecfg 日志：`~/.local/state/hoyo-launcher/logs/<game>-winecfg.log`
 
