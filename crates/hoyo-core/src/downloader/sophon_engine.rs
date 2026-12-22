@@ -286,7 +286,7 @@ where
     let assets_total: u64 = sources.iter().map(|s| s.assets.len() as u64).sum();
     on_progress(TransferProgress {
         phase: TaskPhase::Verifying,
-        message: format!("正在比对预下载差异 (0/{assets_total})"),
+        message: "正在比对预下载差异".into(),
         downloaded_bytes: 0,
         total_bytes: 0,
         completed_items: 0,
@@ -398,7 +398,7 @@ where
                 last_report = Instant::now();
                 on_progress(TransferProgress {
                     phase: TaskPhase::Verifying,
-                    message: format!("正在比对预下载差异 ({assets_checked}/{assets_total})"),
+                    message: "正在比对预下载差异".into(),
                     downloaded_bytes: 0,
                     total_bytes: 0,
                     completed_items: assets_checked,
@@ -694,7 +694,7 @@ where
                     last_report = Instant::now();
                     on_progress(TransferProgress {
                         phase: TaskPhase::Verifying,
-                        message: format!("正在校验本地文件 ({assets_checked}/{assets_total})"),
+                        message: "正在校验本地文件".into(),
                         downloaded_bytes: 0,
                         total_bytes: 0,
                         completed_items: assets_checked,
@@ -746,7 +746,7 @@ where
                 last_report = Instant::now();
                 on_progress(TransferProgress {
                     phase: TaskPhase::Verifying,
-                    message: format!("正在校验本地文件 ({assets_checked}/{assets_total})"),
+                    message: "正在校验本地文件".into(),
                     downloaded_bytes: 0,
                     total_bytes: 0,
                     completed_items: assets_checked,

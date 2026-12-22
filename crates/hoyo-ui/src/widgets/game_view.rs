@@ -531,15 +531,23 @@ impl GameView {
             self.banner.set_revealed(false);
         }
 
-        // 进度卡片
-        if let Some(task) = &st.active_task {
+        // 进度卡片（仅显示当前选中游戏自身的任务）
+        let visible_task = st.active_task.as_ref().filter(|t| {
+            t.game_id == id || (storage_mode == StorageMode::Merged && t.game_id.kind == kind)
+        });
+        if let Some(task) = visible_task {
             self.progress_revealer.set_reveal_child(true);
-            self.progress_title.set_text(&format!(
-                "{}（{}）· {}",
-                task.game_id.kind.display_name(),
-                task.game_id.region.display_name(),
-                task.label
-            ));
+            let title = if task.label.starts_with("切换至") {
+                format!("{} · {}", task.game_id.kind.display_name(), task.label)
+            } else {
+                format!(
+                    "{}（{}）· {}",
+                    task.game_id.kind.display_name(),
+                    task.game_id.region.display_name(),
+                    task.label
+                )
+            };
+            self.progress_title.set_text(&title);
             self.progress_bar.set_fraction(task.progress.fraction());
             self.progress_subtitle
                 .set_text(&progress_subtitle(&task.progress));

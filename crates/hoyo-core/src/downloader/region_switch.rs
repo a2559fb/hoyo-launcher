@@ -119,7 +119,7 @@ where
     let mut done_manifests = 0u64;
     on_progress(TransferProgress {
         phase: TaskPhase::SwitchingRegion,
-        message: format!("正在拉取双端资源清单 (0/{total_manifests})…"),
+        message: "正在拉取双端资源清单".into(),
         downloaded_bytes: 0,
         total_bytes: 0,
         completed_items: 0,
@@ -161,7 +161,7 @@ where
         done_manifests += 1;
         on_progress(TransferProgress {
             phase: TaskPhase::SwitchingRegion,
-            message: format!("正在拉取双端资源清单 ({done_manifests}/{total_manifests})…"),
+            message: "正在拉取双端资源清单".into(),
             downloaded_bytes: 0,
             total_bytes: 0,
             completed_items: done_manifests,
@@ -467,7 +467,7 @@ where
     let mut last_report = Instant::now();
     on_progress(TransferProgress {
         phase: TaskPhase::SwitchingRegion,
-        message: format!("正在比对双端差异与本地缓存 (0/{diff_total})…"),
+        message: "正在比对双端差异与本地缓存".into(),
         downloaded_bytes: 0,
         total_bytes: 0,
         completed_items: 0,
@@ -503,7 +503,7 @@ where
             last_report = Instant::now();
             on_progress(TransferProgress {
                 phase: TaskPhase::SwitchingRegion,
-                message: format!("正在比对双端差异与本地缓存 ({diff_checked}/{diff_total})…"),
+                message: "正在比对双端差异与本地缓存".into(),
                 downloaded_bytes: 0,
                 total_bytes: 0,
                 completed_items: diff_checked,
