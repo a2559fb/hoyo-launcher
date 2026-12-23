@@ -1,6 +1,6 @@
 use hoyo_core::{
-    AppConfig, GameConfigIni, GameId, GameKind, LauncherPaths, LocalInstall, PrefixMode, Region,
-    StorageMode,
+    AppConfig, GameConfigIni, GameId, GameKind, LaunchWindowBehavior, LauncherPaths, LocalInstall,
+    PrefixMode, Region, StorageMode,
 };
 use tempfile::tempdir;
 
@@ -85,4 +85,81 @@ fn local_install_probes_genshin_cn_and_global() {
     std::fs::write(gl_dir.path().join("GenshinImpact.exe"), b"").unwrap();
     let probed_gl = LocalInstall::probe_any(gl_dir.path()).unwrap();
     assert_eq!(probed_gl.0, GameId::new(GameKind::Genshin, Region::Global));
+}
+
+#[test]
+fn sleep_inhibit_and_launch_window_config_defaults_and_roundtrip() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let mut cfg = AppConfig::default_with_paths(&paths);
+
+    assert!(cfg.prevent_sleep_while_downloading);
+    assert!(!cfg.close_on_launch);
+    assert!(cfg.reopen_on_game_exit);
+    assert_eq!(cfg.launch_window_behavior(), LaunchWindowBehavior::KeepOpen);
+
+    cfg.prevent_sleep_while_downloading = false;
+    cfg.close_on_launch = true;
+    cfg.reopen_on_game_exit = false;
+    cfg.save(&paths).unwrap();
+
+    let loaded = AppConfig::load(&paths).unwrap();
+    assert!(!loaded.prevent_sleep_while_downloading);
+    assert!(loaded.close_on_launch);
+    assert!(!loaded.reopen_on_game_exit);
+    assert_eq!(
+        loaded.launch_window_behavior(),
+        LaunchWindowBehavior::CloseOnly
+    );
+}
+
+#[test]
+fn legacy_config_omitting_new_fields_uses_defaults() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    std::fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &paths.config_file,
+        "download_concurrency = 6\nenable_gamemode = true\n",
+    )
+    .unwrap();
+
+    let loaded = AppConfig::load(&paths).unwrap();
+    assert_eq!(loaded.download_concurrency, 6);
+    assert!(loaded.prevent_sleep_while_downloading);
+    assert!(!loaded.close_on_launch);
+    assert!(loaded.reopen_on_game_exit);
+    assert_eq!(
+        loaded.launch_window_behavior(),
+        LaunchWindowBehavior::KeepOpen
+    );
+}
+
+#[test]
+fn launch_window_behavior_covers_all_flag_combinations() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let mut cfg = AppConfig::default_with_paths(&paths);
+
+    cfg.close_on_launch = false;
+    cfg.reopen_on_game_exit = true;
+    assert_eq!(cfg.launch_window_behavior(), LaunchWindowBehavior::KeepOpen);
+
+    cfg.close_on_launch = false;
+    cfg.reopen_on_game_exit = false;
+    assert_eq!(cfg.launch_window_behavior(), LaunchWindowBehavior::KeepOpen);
+
+    cfg.close_on_launch = true;
+    cfg.reopen_on_game_exit = true;
+    assert_eq!(
+        cfg.launch_window_behavior(),
+        LaunchWindowBehavior::CloseAndReopen
+    );
+
+    cfg.close_on_launch = true;
+    cfg.reopen_on_game_exit = false;
+    assert_eq!(
+        cfg.launch_window_behavior(),
+        LaunchWindowBehavior::CloseOnly
+    );
 }

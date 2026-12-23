@@ -213,6 +213,26 @@ impl AppState {
             tracing::error!("保存配置失败: {err}");
         }
     }
+
+    /// 返回当前是否应阻止系统睡眠以及原因；无需阻止时返回 `None`。
+    pub fn sleep_inhibit_reason(&self) -> Option<String> {
+        if !self.config.prevent_sleep_while_downloading {
+            return None;
+        }
+        if let Some(ref task) = self.active_task
+            && !task.paused
+        {
+            return Some(format!(
+                "正在为{}执行{}",
+                task.game_id.kind.display_name(),
+                task.label
+            ));
+        }
+        if self.proton_downloading {
+            return Some("正在下载 dwproton 兼容层".into());
+        }
+        None
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {

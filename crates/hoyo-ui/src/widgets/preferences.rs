@@ -127,6 +127,62 @@ pub fn show_preferences_dialog(
     }
     dl_group.add(&conc_row);
 
+    let prevent_sleep_row = adw::SwitchRow::builder()
+        .title("下载时阻止系统睡眠")
+        .subtitle("下载、更新、预下载或切换区服期间阻止系统进入睡眠（暂停或完成后自动恢复）")
+        .active(state.borrow().config.prevent_sleep_while_downloading)
+        .build();
+    {
+        let state = state.clone();
+        let on_changed = on_changed.clone();
+        prevent_sleep_row.connect_active_notify(move |row| {
+            state.borrow_mut().config.prevent_sleep_while_downloading = row.is_active();
+            state.borrow().save_config();
+            on_changed();
+        });
+    }
+    dl_group.add(&prevent_sleep_row);
+
+    let behavior_group = adw::PreferencesGroup::new();
+    behavior_group.set_title("启动器行为");
+
+    let close_on_launch = state.borrow().config.close_on_launch;
+    let reopen_on_exit_row = adw::SwitchRow::builder()
+        .title("关闭游戏后重新打开启动器")
+        .subtitle("开启时在后台等待游戏退出并自动恢复主窗口；关闭时启动游戏后彻底退出启动器")
+        .active(state.borrow().config.reopen_on_game_exit)
+        .sensitive(close_on_launch)
+        .build();
+    {
+        let state = state.clone();
+        let on_changed = on_changed.clone();
+        reopen_on_exit_row.connect_active_notify(move |row| {
+            state.borrow_mut().config.reopen_on_game_exit = row.is_active();
+            state.borrow().save_config();
+            on_changed();
+        });
+    }
+
+    let close_on_launch_row = adw::SwitchRow::builder()
+        .title("启动游戏时自动关闭启动器")
+        .subtitle("游戏启动后自动关闭启动器主窗口（关闭下方选项时将直接退出进程）")
+        .active(close_on_launch)
+        .build();
+    {
+        let state = state.clone();
+        let on_changed = on_changed.clone();
+        let reopen_row = reopen_on_exit_row.clone();
+        close_on_launch_row.connect_active_notify(move |row| {
+            let enabled = row.is_active();
+            state.borrow_mut().config.close_on_launch = enabled;
+            state.borrow().save_config();
+            reopen_row.set_sensitive(enabled);
+            on_changed();
+        });
+    }
+    behavior_group.add(&close_on_launch_row);
+    behavior_group.add(&reopen_on_exit_row);
+
     let voice_group = adw::PreferencesGroup::new();
     voice_group.set_title("默认语音包");
     voice_group.set_description(Some("新游戏默认下载的语音包语言（可按游戏单独覆盖）"));
@@ -158,6 +214,7 @@ pub fn show_preferences_dialog(
     }
 
     general_page.add(&dl_group);
+    general_page.add(&behavior_group);
     general_page.add(&voice_group);
     dialog.add(&general_page);
 

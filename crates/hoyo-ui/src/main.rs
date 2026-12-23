@@ -1,4 +1,5 @@
 mod app;
+mod inhibit;
 mod state;
 mod widgets;
 

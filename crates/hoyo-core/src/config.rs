@@ -42,6 +42,17 @@ pub enum StorageMode {
     Merged,
 }
 
+/// 启动游戏后对启动器窗口的处理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchWindowBehavior {
+    /// 保持启动器窗口打开。
+    KeepOpen,
+    /// 启动游戏后自动关闭/隐藏窗口，并在游戏退出后重新打开。
+    CloseAndReopen,
+    /// 启动游戏后直接退出启动器，游戏退出后不再重新打开。
+    CloseOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -52,6 +63,9 @@ pub struct AppConfig {
     pub gpu_mode: GpuMode,
     pub enable_gamemode: bool,
     pub download_concurrency: usize,
+    pub prevent_sleep_while_downloading: bool,
+    pub close_on_launch: bool,
+    pub reopen_on_game_exit: bool,
     pub default_voice_langs: Vec<String>,
     pub games: BTreeMap<GameKind, GameSettings>,
 }
@@ -66,8 +80,21 @@ impl AppConfig {
             gpu_mode: GpuMode::AutoDiscrete,
             enable_gamemode: true,
             download_concurrency: 8,
+            prevent_sleep_while_downloading: true,
+            close_on_launch: false,
+            reopen_on_game_exit: true,
             default_voice_langs: vec!["zh-cn".to_string()],
             games: BTreeMap::new(),
+        }
+    }
+
+    pub fn launch_window_behavior(&self) -> LaunchWindowBehavior {
+        if !self.close_on_launch {
+            LaunchWindowBehavior::KeepOpen
+        } else if self.reopen_on_game_exit {
+            LaunchWindowBehavior::CloseAndReopen
+        } else {
+            LaunchWindowBehavior::CloseOnly
         }
     }
 

@@ -265,6 +265,7 @@ fn spawn_launch_spec(spec: &LaunchSpec) -> Result<Child> {
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
         .envs(&spec.env)
+        .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err))
         .kill_on_drop(false);

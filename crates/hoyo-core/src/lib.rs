@@ -8,7 +8,9 @@ pub mod paths;
 pub mod proton;
 pub mod runner;
 
-pub use config::{AppConfig, GameSettings, GpuMode, PrefixMode, ProtonPolicy, StorageMode};
+pub use config::{
+    AppConfig, GameSettings, GpuMode, LaunchWindowBehavior, PrefixMode, ProtonPolicy, StorageMode,
+};
 pub use error::{CoreError, Result};
 pub use game::{
     GameConfigIni, GameId, GameKind, GameMeta, LocalInstall, Region, VOICE_LANGUAGES,

@@ -1,7 +1,7 @@
 use gtk::prelude::*;
 use gtk4 as gtk;
 use libadwaita as adw;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,10 +11,11 @@ use tokio::sync::Mutex as TokioMutex;
 use hoyo_core::api::{HttpClient, HypClient, build_http_client};
 use hoyo_core::downloader::{DownloadControl, TaskPhase, TransferProgress};
 use hoyo_core::{
-    AppConfig, CoreError, GameId, GameKind, LaunchRequest, LauncherPaths, LocalInstall,
-    ProtonResolution, Region, RunningGame, StorageMode, WinecfgRequest,
+    AppConfig, CoreError, GameId, GameKind, LaunchRequest, LaunchWindowBehavior, LauncherPaths,
+    LocalInstall, ProtonResolution, Region, RunningGame, StorageMode, WinecfgRequest,
 };
 
+use crate::inhibit::SleepInhibitor;
 use crate::state::{ActiveTask, AppState, DecodedImage, UiEvent};
 use crate::widgets::game_settings::{show_game_settings_dialog, show_log_dialog};
 use crate::widgets::game_view::{BannerMode, GameView, GameViewCallbacks, PrimaryAction};
@@ -36,8 +37,62 @@ struct RuntimeCtx {
     running: Arc<TokioMutex<BTreeMap<GameId, RunningGame>>>,
 }
 
+struct WindowLifecycle {
+    app: adw::Application,
+    window: adw::ApplicationWindow,
+    hold_guard: RefCell<Option<gtk::gio::ApplicationHoldGuard>>,
+    hidden_for_game: Cell<bool>,
+}
+
+impl WindowLifecycle {
+    fn new(app: &adw::Application, window: &adw::ApplicationWindow) -> Rc<Self> {
+        Rc::new(Self {
+            app: app.clone(),
+            window: window.clone(),
+            hold_guard: RefCell::new(None),
+            hidden_for_game: Cell::new(false),
+        })
+    }
+
+    fn hide_until_game_exit(&self) {
+        if self.hold_guard.borrow().is_none() {
+            *self.hold_guard.borrow_mut() = Some(self.app.hold());
+        }
+        self.hidden_for_game.set(true);
+        self.window.set_visible(false);
+        tracing::info!("游戏已启动，已自动关闭启动器窗口，等待游戏退出后重新打开");
+    }
+
+    fn restore_from_game_exit(&self) {
+        if self.hidden_for_game.replace(false) {
+            self.window.set_visible(true);
+            self.window.present();
+            self.hold_guard.borrow_mut().take();
+            tracing::info!("游戏已退出，已重新打开启动器窗口");
+        }
+    }
+
+    fn restore_on_activate(&self) {
+        self.hidden_for_game.set(false);
+        self.window.set_visible(true);
+        self.window.present();
+        self.hold_guard.borrow_mut().take();
+    }
+
+    fn clear_hold(&self) {
+        self.hidden_for_game.set(false);
+        self.hold_guard.borrow_mut().take();
+    }
+
+    fn quit(&self) {
+        self.clear_hold();
+        self.app.quit();
+    }
+}
+
 pub fn run() {
     let app = adw::Application::builder().application_id(APP_ID).build();
+    let lifecycle_slot: Rc<RefCell<Option<Rc<WindowLifecycle>>>> = Rc::new(RefCell::new(None));
     app.connect_startup(|_| {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(include_str!("style.css"));
@@ -50,11 +105,24 @@ pub fn run() {
             register_embedded_icon(&display);
         }
     });
-    app.connect_activate(build_ui);
+    {
+        let lifecycle_slot = lifecycle_slot.clone();
+        app.connect_activate(move |app| {
+            if let Some(ref lifecycle) = *lifecycle_slot.borrow() {
+                lifecycle.restore_on_activate();
+                return;
+            }
+            let lifecycle = build_ui(app);
+            *lifecycle_slot.borrow_mut() = Some(lifecycle);
+        });
+    }
+    app.connect_shutdown(move |_| {
+        lifecycle_slot.borrow_mut().take();
+    });
     app.run();
 }
 
-fn build_ui(app: &adw::Application) {
+fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
     let paths = LauncherPaths::resolve();
     let _ = paths.ensure_dirs();
     let config = AppConfig::load(&paths).unwrap_or_else(|e| {
@@ -86,16 +154,37 @@ fn build_ui(app: &adw::Application) {
         .content(&toast_overlay)
         .build();
 
+    let sleep_inhibitor = SleepInhibitor::new(app);
+    let lifecycle = WindowLifecycle::new(app, &window);
+    {
+        let lifecycle = lifecycle.clone();
+        let sleep_inhibitor = sleep_inhibitor.clone();
+        window.connect_close_request(move |_| {
+            lifecycle.clear_hold();
+            sleep_inhibitor.release();
+            gtk::glib::Propagation::Proceed
+        });
+    }
+    {
+        let sleep_inhibitor = sleep_inhibitor.clone();
+        app.connect_shutdown(move |_| {
+            sleep_inhibitor.release();
+        });
+    }
+
     let ui_ref: UiViewsRef = Rc::new(RefCell::new(None));
 
     let refresh_all: Rc<dyn Fn()> = {
         let state = state.clone();
         let ui_ref = ui_ref.clone();
+        let sleep_inhibitor = sleep_inhibitor.clone();
         Rc::new(move || {
             if let Some((ref sb, ref gv)) = *ui_ref.borrow() {
                 sb.refresh(&state);
                 gv.refresh(&state);
             }
+            let reason = state.borrow().sleep_inhibit_reason();
+            sleep_inhibitor.sync(reason.as_deref());
         })
     };
 
@@ -743,9 +832,17 @@ fn build_ui(app: &adw::Application) {
         Rc::new(move || {
             let id = state.borrow().current_game_id();
             let running = ctx.running.clone();
+            let tx = ctx.tx.clone();
             ctx.rt.spawn(async move {
                 if let Some(mut game) = running.lock().await.remove(&id) {
                     let _ = game.kill().await;
+                    let _ = game.wait().await;
+                    let _ = tx
+                        .send(UiEvent::GameExited {
+                            game_id: id,
+                            code: None,
+                        })
+                        .await;
                 }
             });
         })
@@ -1148,6 +1245,8 @@ fn build_ui(app: &adw::Application) {
         let state = state.clone();
         let refresh_all = refresh_all.clone();
         let show_toast = show_toast.clone();
+        let lifecycle = lifecycle.clone();
+        let sleep_inhibitor = sleep_inhibitor.clone();
         gtk::glib::MainContext::default().spawn_local(async move {
             while let Ok(ev) = rx.recv().await {
                 match ev {
@@ -1246,13 +1345,50 @@ fn build_ui(app: &adw::Application) {
                     }
                     UiEvent::GameStarted { game_id, pid } => {
                         tracing::info!("{} 已启动 (pid={pid:?})", game_id.biz());
-                        state.borrow_mut().running_games.insert(game_id);
+                        let (behavior, has_active_download, has_winecfg) = {
+                            let mut st = state.borrow_mut();
+                            st.running_games.insert(game_id);
+                            (
+                                st.config.launch_window_behavior(),
+                                st.active_task.is_some() || st.proton_downloading,
+                                !st.running_winecfg_prefixes.is_empty(),
+                            )
+                        };
                         refresh_all();
+                        match behavior {
+                            LaunchWindowBehavior::KeepOpen => {}
+                            LaunchWindowBehavior::CloseAndReopen => {
+                                lifecycle.hide_until_game_exit();
+                            }
+                            LaunchWindowBehavior::CloseOnly => {
+                                if has_active_download {
+                                    show_toast(
+                                        "游戏已启动；当前存在进行中的下载任务，启动器暂不自动退出"
+                                            .into(),
+                                    );
+                                } else if has_winecfg {
+                                    show_toast(
+                                        "游戏已启动；winecfg 仍在运行，启动器暂不自动退出".into(),
+                                    );
+                                } else {
+                                    sleep_inhibitor.release();
+                                    tracing::info!("游戏已启动，按配置自动退出启动器");
+                                    lifecycle.quit();
+                                }
+                            }
+                        }
                     }
                     UiEvent::GameExited { game_id, code } => {
                         tracing::info!("{} 已退出 (code={code:?})", game_id.biz());
-                        state.borrow_mut().running_games.remove(&game_id);
+                        let no_running_games = {
+                            let mut st = state.borrow_mut();
+                            st.running_games.remove(&game_id);
+                            st.running_games.is_empty()
+                        };
                         refresh_all();
+                        if no_running_games {
+                            lifecycle.restore_from_game_exit();
+                        }
                         if let Some(c) = code
                             && c != 0
                         {
@@ -1263,8 +1399,15 @@ fn build_ui(app: &adw::Application) {
                         }
                     }
                     UiEvent::GameLaunchFailed { game_id, error } => {
-                        state.borrow_mut().running_games.remove(&game_id);
+                        let no_running_games = {
+                            let mut st = state.borrow_mut();
+                            st.running_games.remove(&game_id);
+                            st.running_games.is_empty()
+                        };
                         refresh_all();
+                        if no_running_games {
+                            lifecycle.restore_from_game_exit();
+                        }
                         show_toast(format!("启动失败：{error}"));
                     }
                     UiEvent::WinecfgExited {
@@ -1311,6 +1454,7 @@ fn build_ui(app: &adw::Application) {
 
     window.present();
     fetch_snapshots();
+    lifecycle
 }
 
 fn register_embedded_icon(display: &gtk::gdk::Display) {

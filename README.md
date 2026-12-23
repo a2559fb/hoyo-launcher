@@ -10,6 +10,7 @@
 - **国服 / 国际服合并储存与一键切换**：原神、星穹铁道、绝区零支持通过同级 `.region_cache` 目录实现差分切换（原神自动原子重命名 `YuanShen_Data` ↔ `GenshinImpact_Data`）；崩坏3因双端版本长期不同步，强制保持独立目录。
 - **绝区零 DX12 启动**：内置 `-use-d3d12` 开关。
 - **显卡与 GameMode**：双显卡自动注入 NVIDIA PRIME / `DRI_PRIME` 独显卸载变量；检测到 `gamemoderun` 时默认启用 GameMode。
+- **电源与窗口行为**：下载期间默认阻止系统睡眠（暂停或完成后自动恢复）；支持启动游戏时自动关闭启动器，并可选择退出游戏后重新打开或直接退出。
 - **原生桌面 UI**：严格遵循 GNOME HIG / Adwaita 规范，无 WebView / Tauri 依赖。
 
 ## 依赖
