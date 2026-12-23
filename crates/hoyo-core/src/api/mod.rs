@@ -4,8 +4,9 @@ pub mod sophon;
 pub use reqwest::Client as HttpClient;
 
 pub use hyp::{
-    BasicGameInfo, BranchDetail, GameBranch, GameLaunchConfig, GamePackageEntry, GamePackageSet,
-    HypClient, HypGame, PackageFile, RegionSnapshot, build_http_client,
+    BasicGameInfo, BranchCategory, BranchDetail, GameBranch, GameLaunchConfig, GamePackageEntry,
+    GamePackageSet, HypClient, HypGame, HypGameDisplay, HypRegionCatalog, PackageFile,
+    build_http_client, de_u64_lenient, get_json_with_retry,
 };
 pub use sophon::{
     AssetChunk, AssetProperty, SophonBuild, SophonDownloadInfo, SophonManifestEntry,

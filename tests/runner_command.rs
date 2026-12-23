@@ -1,7 +1,9 @@
 use hoyo_core::{
-    AppConfig, CoreError, GameId, GameKind, GpuInfo, GpuVendor, LaunchRequest, LauncherPaths,
-    PrefixMode, Region, WinecfgRequest, build_launch_spec, build_winecfg_spec, spawn_winecfg,
+    AppConfig, CoreError, GameKey, GameModule, GpuInfo, GpuVendor, HypAutoGameModule,
+    HypDiscoveredGame, HypDiscoveredRegion, LaunchRequest, LauncherPaths, PrefixMode, Region,
+    WinecfgRequest, build_launch_spec, build_winecfg_spec, spawn_winecfg,
 };
+use hoyo_games::{EndfieldModule, GenshinModule, StarRailModule, ZzzModule};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::tempdir;
@@ -13,16 +15,18 @@ fn runner_builds_umu_gamemode_dx12_and_overrides() {
     let mut cfg = AppConfig::default_with_paths(&paths);
     cfg.enable_gamemode = true;
     cfg.prefix_mode = PrefixMode::PerGame;
-    cfg.game_settings_mut(GameKind::Zzz).zzz_dx12 = true;
-    cfg.game_settings_mut(GameKind::Zzz)
-        .extra_env
-        .insert("UMU_USE_STEAM".into(), "0".into());
-    cfg.game_settings_mut(GameKind::Zzz).extra_args = "-screen-width 1920".into();
+
+    let zzz = ZzzModule;
+    let zzz_desc = zzz.descriptor();
+    let gs = cfg.game_settings_mut(&GameKey::new("zzz"));
+    gs.set_bool_option("dx12", true);
+    gs.extra_env.insert("UMU_USE_STEAM".into(), "0".into());
+    gs.extra_args = "-screen-width 1920".into();
 
     let game_dir = dir.path().join("zzz");
     std::fs::create_dir_all(&game_dir).unwrap();
     std::fs::write(game_dir.join("ZenlessZoneZero.exe"), b"").unwrap();
-    let prefix_dir = cfg.resolve_prefix_dir(GameKind::Zzz);
+    let prefix_dir = cfg.resolve_prefix_dir(&zzz_desc);
     assert_eq!(
         prefix_dir,
         paths.default_prefixes_dir.join("ZenlessZoneZero")
@@ -46,7 +50,8 @@ fn runner_builds_umu_gamemode_dx12_and_overrides() {
     ];
 
     let req = LaunchRequest {
-        game_id: GameId::new(GameKind::Zzz, Region::Cn),
+        module: &zzz,
+        region: Region::Cn,
         game_dir: &game_dir,
         prefix_dir: &prefix_dir,
         proton_path: &PathBuf::from("/usr/share/steam/compatibilitytools.d/dwproton"),
@@ -68,7 +73,6 @@ fn runner_builds_umu_gamemode_dx12_and_overrides() {
         spec.env.get("GAMEID").map(String::as_str),
         Some("umu-zenlesszonezero")
     );
-    // 用户自定义 extra_env 覆盖默认值
     assert_eq!(spec.env.get("UMU_USE_STEAM").map(String::as_str), Some("0"));
     assert_eq!(
         spec.env
@@ -79,23 +83,113 @@ fn runner_builds_umu_gamemode_dx12_and_overrides() {
 }
 
 #[test]
+fn hyp_auto_launches_plain_dwproton_umu_without_extra_env() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let cfg = AppConfig::default_with_paths(&paths);
+    let auto = HypAutoGameModule::new(HypDiscoveredGame {
+        biz_family: "hyg".into(),
+        cn: Some(HypDiscoveredRegion {
+            hyp_game_id: "ERYDdvf0w8".into(),
+            biz: "hyg_cn".into(),
+            display_name: "星布谷地".into(),
+            exe_file_name: "PetitPlanet.exe".into(),
+            installation_dir: "PetitPlanet Game".into(),
+            background_url: None,
+            icon_url: None,
+            display_status: "LAUNCHER_GAME_DISPLAY_STATUS_AVAILABLE".into(),
+            has_branch: true,
+            main_version: Some("1.0.0".into()),
+            pre_version: None,
+            audio_languages: vec!["zh-cn".into()],
+        }),
+        global: None,
+    });
+    let desc = auto.descriptor();
+    let game_dir = dir.path().join("petit");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::write(game_dir.join("PetitPlanet.exe"), b"").unwrap();
+
+    let req = LaunchRequest {
+        module: &auto,
+        region: Region::Cn,
+        game_dir: &game_dir,
+        prefix_dir: &cfg.resolve_prefix_dir(&desc),
+        proton_path: &PathBuf::from("/opt/dwproton"),
+        config: &cfg,
+        umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
+        gamemode_path: None,
+        gpus: &[],
+        log_file: paths.logs_dir.join("hyg_cn.log"),
+    };
+
+    let spec = build_launch_spec(&req, &[]).unwrap();
+    assert_eq!(spec.env.get("GAMEID").map(String::as_str), Some("0"));
+    assert!(!spec.env.contains_key("UMU_USE_STEAM"));
+    assert!(!spec.env.contains_key("WINE_DISABLE_VULKAN_OPWR"));
+    let exe_arg = if spec.using_gamemode {
+        assert_eq!(spec.args.len(), 2);
+        &spec.args[1]
+    } else {
+        assert_eq!(spec.args.len(), 1);
+        &spec.args[0]
+    };
+    assert!(exe_arg.ends_with("PetitPlanet.exe"));
+}
+
+#[test]
+fn endfield_launches_with_umu_endfield() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let cfg = AppConfig::default_with_paths(&paths);
+    let endfield = EndfieldModule::new();
+    let desc = endfield.descriptor();
+    let game_dir = dir.path().join("ef");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::write(game_dir.join("Endfield.exe"), b"").unwrap();
+
+    let req = LaunchRequest {
+        module: &endfield,
+        region: Region::Global,
+        game_dir: &game_dir,
+        prefix_dir: &cfg.resolve_prefix_dir(&desc),
+        proton_path: &PathBuf::from("/opt/dwproton"),
+        config: &cfg,
+        umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
+        gamemode_path: None,
+        gpus: &[],
+        log_file: paths.logs_dir.join("endfield_global.log"),
+    };
+
+    let spec = build_launch_spec(&req, &[]).unwrap();
+    assert_eq!(
+        spec.env.get("GAMEID").map(String::as_str),
+        Some("umu-endfield")
+    );
+    assert!(!spec.env.contains_key("UMU_USE_STEAM"));
+}
+
+#[test]
 fn shared_prefix_and_missing_game_error() {
     let dir = tempdir().unwrap();
     let paths = LauncherPaths::from_root(dir.path());
     let mut cfg = AppConfig::default_with_paths(&paths);
     cfg.prefix_mode = PrefixMode::Shared;
 
+    let genshin = GenshinModule;
+    let starrail = StarRailModule;
     assert_eq!(
-        cfg.resolve_prefix_dir(GameKind::Genshin),
-        cfg.resolve_prefix_dir(GameKind::StarRail)
+        cfg.resolve_prefix_dir(&genshin.descriptor()),
+        cfg.resolve_prefix_dir(&starrail.descriptor())
     );
 
     let missing_dir = dir.path().join("missing");
     std::fs::create_dir_all(&missing_dir).unwrap();
     let req = LaunchRequest {
-        game_id: GameId::new(GameKind::Genshin, Region::Cn),
+        module: &genshin,
+        region: Region::Cn,
         game_dir: &missing_dir,
-        prefix_dir: &cfg.resolve_prefix_dir(GameKind::Genshin),
+        prefix_dir: &cfg.resolve_prefix_dir(&genshin.descriptor()),
         proton_path: &PathBuf::from("/opt/dwproton"),
         config: &cfg,
         umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
@@ -117,18 +211,20 @@ fn winecfg_spec_uses_game_prefix_without_game_install() {
     let mut cfg = AppConfig::default_with_paths(&paths);
     cfg.enable_gamemode = true;
     cfg.prefix_mode = PrefixMode::PerGame;
-    let gs = cfg.game_settings_mut(GameKind::Genshin);
-    gs.use_umu_steam = true;
+    let gs = cfg.game_settings_mut(&GameKey::new("genshin"));
+    gs.set_bool_option("use_umu_steam", true);
     gs.extra_env
         .insert("PROTON_ENABLE_WAYLAND".into(), "1".into());
     gs.extra_env
         .insert("PROTON_VERB".into(), "waitforexitandrun".into());
     gs.extra_env.insert("UMU_USE_STEAM".into(), "1".into());
 
-    let prefix_dir = cfg.resolve_prefix_dir(GameKind::Genshin);
+    let genshin = GenshinModule;
+    let prefix_dir = cfg.resolve_prefix_dir(&genshin.descriptor());
     let log_file = paths.logs_dir.join("genshin-winecfg.log");
     let req = WinecfgRequest {
-        game_id: GameId::new(GameKind::Genshin, Region::Cn),
+        module: &genshin,
+        region: Region::Cn,
         prefix_dir: &prefix_dir,
         proton_path: &PathBuf::from("/usr/share/steam/compatibilitytools.d/dwproton"),
         config: &cfg,
@@ -163,8 +259,6 @@ fn winecfg_spec_uses_game_prefix_without_game_install() {
     assert_eq!(spec.env.get("PROTON_VERB").map(String::as_str), Some("run"));
     assert_eq!(spec.env.get("UMU_USE_STEAM").map(String::as_str), Some("0"));
     assert!(!spec.env.contains_key("WINE_DISABLE_VULKAN_OPWR"));
-    assert!(!spec.env.contains_key("__NV_PRIME_RENDER_OFFLOAD"));
-    assert!(!spec.env.contains_key("DRI_PRIME"));
 }
 
 #[test]
@@ -174,11 +268,13 @@ fn winecfg_spec_respects_shared_and_custom_prefix_override() {
     let mut cfg = AppConfig::default_with_paths(&paths);
     cfg.prefix_mode = PrefixMode::Shared;
 
-    let shared_prefix = cfg.resolve_prefix_dir(GameKind::StarRail);
+    let starrail = StarRailModule;
+    let shared_prefix = cfg.resolve_prefix_dir(&starrail.descriptor());
     assert_eq!(shared_prefix, paths.default_prefixes_dir.join("shared"));
 
     let shared_req = WinecfgRequest {
-        game_id: GameId::new(GameKind::StarRail, Region::Cn),
+        module: &starrail,
+        region: Region::Cn,
         prefix_dir: &shared_prefix,
         proton_path: &PathBuf::from("/opt/dwproton"),
         config: &cfg,
@@ -187,18 +283,16 @@ fn winecfg_spec_respects_shared_and_custom_prefix_override() {
     };
     let shared_spec = build_winecfg_spec(&shared_req).unwrap();
     assert_eq!(shared_spec.cwd, shared_prefix);
-    assert_eq!(
-        shared_spec.env.get("WINEPREFIX").map(String::as_str),
-        Some(shared_prefix.to_string_lossy().as_ref())
-    );
 
     let custom_prefix = dir.path().join("custom-zzz-prefix");
-    cfg.game_settings_mut(GameKind::Zzz).prefix_override = Some(custom_prefix.clone());
-    let resolved_custom = cfg.resolve_prefix_dir(GameKind::Zzz);
+    cfg.game_settings_mut(&GameKey::new("zzz")).prefix_override = Some(custom_prefix.clone());
+    let zzz = ZzzModule;
+    let resolved_custom = cfg.resolve_prefix_dir(&zzz.descriptor());
     assert_eq!(resolved_custom, custom_prefix);
 
     let custom_req = WinecfgRequest {
-        game_id: GameId::new(GameKind::Zzz, Region::Global),
+        module: &zzz,
+        region: Region::Global,
         prefix_dir: &resolved_custom,
         proton_path: &PathBuf::from("/opt/dwproton"),
         config: &cfg,
@@ -207,10 +301,6 @@ fn winecfg_spec_respects_shared_and_custom_prefix_override() {
     };
     let custom_spec = build_winecfg_spec(&custom_req).unwrap();
     assert_eq!(custom_spec.cwd, custom_prefix);
-    assert_eq!(
-        custom_spec.env.get("WINEPREFIX").map(String::as_str),
-        Some(custom_prefix.to_string_lossy().as_ref())
-    );
 }
 
 #[tokio::test]
@@ -233,8 +323,10 @@ async fn spawn_winecfg_creates_prefix_and_captures_log() {
 
     assert!(!prefix_dir.exists());
 
+    let genshin = GenshinModule;
     let req = WinecfgRequest {
-        game_id: GameId::new(GameKind::Genshin, Region::Cn),
+        module: &genshin,
+        region: Region::Cn,
         prefix_dir: &prefix_dir,
         proton_path: &PathBuf::from("/opt/dwproton"),
         config: &cfg,

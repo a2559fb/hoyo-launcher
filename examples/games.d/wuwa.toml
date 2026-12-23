@@ -1,0 +1,34 @@
+# 鸣潮 (Wuthering Waves) 自定义游戏配置模板
+#
+# 使用方式：复制到 ~/.config/hoyo-launcher/games.d/wuwa.toml，
+# 然后在「管理游戏库 → 自定义 / 插件 → 重载」生效。
+#
+# 导入目录：在主界面「存储与区服 → 安装目录」点击「导入 / 指定…」，
+# 选择包含 Client/ 目录的游戏根目录。若直接选择 Client/Binaries/Win64/，
+# 请将 exe_name 改为 "Client-Win64-Shipping.exe"。
+
+key = "wuwa"
+display_name = "鸣潮"
+english_name = "Wuthering Waves"
+publisher = "库洛游戏"
+dir_name = "WutheringWaves"
+icon_name = "applications-games-symbolic"
+umu_game_id = "umu-wuthering-waves"
+exe_name = "Client/Binaries/Win64/Client-Win64-Shipping.exe"
+default_args = "-SkipSplash"
+
+# 可选：自定义背景图（本地绝对路径或 https:// 图片链接）
+# background = "/path/to/wuwa-bg.webp"
+
+# 可选：默认注入的环境变量
+# [default_env]
+# EXAMPLE_KEY = "1"
+
+[[options]]
+key = "dx11"
+title = "启用 DirectX 11 模式"
+subtitle = "附加 -dx11 启动参数（若 DX12 闪退或卡顿可开启）"
+default = false
+show_in_main_view = true
+main_view_group = "图形渲染"
+arg_when_true = "-dx11"

@@ -1,0 +1,32 @@
+# 白银之城 (Silver Palace) 自定义游戏配置模板
+#
+# 使用方式：复制到 ~/.config/hoyo-launcher/games.d/silver_palace.toml，
+# 然后在「管理游戏库 → 自定义 / 插件 → 重载」生效。
+#
+# 导入目录：在主界面「存储与区服 → 安装目录」点击「导入 / 指定…」，
+# 选择包含 SilverPalaceClient.exe 的 "Silver Palace" 游戏客户端目录。
+#
+# 提示：更新客户端请先运行官方启动器，完成后回到此处即可直接启动游玩。
+# 若退出后偶尔出现后台残留进程，可在主界面点击「停止游戏」结束。
+
+key = "silver_palace"
+display_name = "白银之城"
+english_name = "Silver Palace"
+publisher = "Elementa / 乐元素"
+dir_name = "SilverPalace"
+icon_name = "applications-games-symbolic"
+umu_game_id = "0"
+exe_name = "SilverPalaceClient.exe"
+default_args = ""
+
+# 可选：自定义背景图（本地绝对路径或 https:// 图片链接）
+# background = "/path/to/silver-palace-bg.webp"
+
+[[options]]
+key = "dx11"
+title = "启用 DirectX 11 模式"
+subtitle = "附加 -dx11 启动参数（部分显卡下更稳定）"
+default = false
+show_in_main_view = true
+main_view_group = "图形渲染"
+arg_when_true = "-dx11"

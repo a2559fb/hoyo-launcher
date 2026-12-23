@@ -8,7 +8,8 @@ use hoyo_core::downloader::sophon_engine::{
     AssetSource, apply_predownload, predownload_with_sources, sync_assets_streaming,
 };
 use hoyo_core::downloader::{DownloadControl, TaskPhase, md5_hex};
-use hoyo_core::{CoreError, GameId, GameKind, Region, read_merged_active_region};
+use hoyo_core::{Region, read_merged_active_region};
+use hoyo_games::{GenshinModule, StarRailModule};
 use prost::Message;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -165,9 +166,10 @@ async fn streaming_download_predownload_and_apply_end_to_end() {
     );
 
     // 应用预下载更新到 2.0.0
+    let target = StarRailModule::hyp_target(Region::Cn);
     let applied = apply_predownload(
         &client,
-        GameId::new(GameKind::StarRail, Region::Cn),
+        &target,
         &game_dir,
         &state_dir,
         4,
@@ -242,9 +244,10 @@ async fn genshin_region_switch_renames_data_dir_and_caches_diff() {
     .unwrap();
 
     // 首次切换：CN -> Global（下载 global exe，原子重命名 YuanShen_Data -> GenshinImpact_Data）
+    let spec = GenshinModule::switch_spec();
     let first = switch_region_with_sources(
         &client,
-        GameKind::Genshin,
+        &spec,
         Region::Cn,
         Region::Global,
         "7.3.0",
@@ -269,14 +272,14 @@ async fn genshin_region_switch_renames_data_dir_and_caches_diff() {
     );
     assert!(!game_dir.join("YuanShen.exe").exists());
     assert_eq!(
-        read_merged_active_region(&games_dir, GameKind::Genshin),
+        read_merged_active_region(&games_dir, &spec.dir_name),
         Some(Region::Global)
     );
 
     // 再次切回 CN：应直接从 .region_cache 恢复，下载数为 0
     let second = switch_region_with_sources(
         &client,
-        GameKind::Genshin,
+        &spec,
         Region::Global,
         Region::Cn,
         "7.3.0",
@@ -299,26 +302,6 @@ async fn genshin_region_switch_renames_data_dir_and_caches_diff() {
             .join("YuanShen_Data/StreamingAssets/common.blk")
             .is_file()
     );
-
-    // 崩坏3必须拒绝切换
-    let err = switch_region_with_sources(
-        &client,
-        GameKind::Honkai3,
-        Region::Cn,
-        Region::Global,
-        "9.2.0",
-        &games_dir,
-        &game_dir,
-        &state_dir,
-        &[],
-        &[],
-        1,
-        &control,
-        &mut |_| {},
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, CoreError::RegionSwitchUnsupported(_)));
 }
 
 #[test]

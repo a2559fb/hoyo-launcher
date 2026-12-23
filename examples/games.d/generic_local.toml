@@ -1,0 +1,55 @@
+# 通用本地游戏自定义配置模板（含常用字段说明）
+#
+# 使用方式：复制并重命名为 ~/.config/hoyo-launcher/games.d/<key>.toml，
+# 然后在「管理游戏库 → 自定义 / 插件 → 重载」生效。
+
+# 唯一标识（必填；仅允许字母、数字、-、_）
+key = "my_game"
+# 界面显示名称（必填）
+display_name = "我的自定义游戏"
+# 副标题 / 英文名（可选）
+english_name = "My Custom Game"
+# 厂商 / 来源标签（可选）
+publisher = ""
+# 默认安装目录名与独立 Prefix 目录名（可选，默认等于 key）
+dir_name = "MyCustomGame"
+# 图标名称（可选，遵循 freedesktop 图标命名）
+icon_name = "applications-games-symbolic"
+# UMU GAMEID（可选，默认 "0"；若 umu-database 有条目可填如 "umu-xxx"）
+umu_game_id = "0"
+# 相对于安装目录的可执行文件路径（必填，除非配置了 [regions.*]）
+exe_name = "Game.exe"
+# 可选：自定义工作目录（相对安装目录，默认使用 exe 所在目录）
+# cwd = "."
+# 默认启动参数（可选）
+default_args = ""
+
+# 可选：背景图（本地绝对路径或 https:// 图片链接）
+# background = "/path/to/bg.webp"
+
+# 可选：默认环境变量
+# [default_env]
+# DXVK_HUD = "fps"
+
+# 可选：自定义开关项
+# show_in_main_view = true  -> 仅显示在主界面
+# show_in_main_view = false -> 仅显示在「当前游戏设置」弹窗（遵守 UI 单一入口规范）
+[[options]]
+key = "dx11"
+title = "启用 DirectX 11 模式"
+subtitle = "附加 -dx11 启动参数"
+default = false
+show_in_main_view = true
+main_view_group = "图形渲染"
+arg_when_true = "-dx11"
+
+# 可选：仅在「当前游戏设置」内显示的低频开关示例
+[[options]]
+key = "debug_log"
+title = "输出额外调试日志"
+subtitle = "附加示例环境变量，仅在当前游戏设置中可见"
+default = false
+show_in_main_view = false
+
+[options.env_when_true]
+WINEDEBUG = "+timestamp"

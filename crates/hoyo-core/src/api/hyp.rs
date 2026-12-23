@@ -1,10 +1,9 @@
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::time::Duration;
 
 use crate::error::{CoreError, Result};
-use crate::game::{GameId, GameKind, Region};
+use crate::game::Region;
 
 const API_MAX_RETRIES: usize = 3;
 
@@ -19,7 +18,7 @@ pub fn build_http_client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-pub(crate) async fn get_json_with_retry<T: DeserializeOwned>(
+pub async fn get_json_with_retry<T: DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
     query: &[(&str, &str)],
@@ -66,8 +65,8 @@ pub(crate) async fn get_json_with_retry<T: DeserializeOwned>(
     Err(last_err.unwrap_or_else(|| CoreError::Other(format!("请求失败: {url}"))))
 }
 
-/// 兼容 miHoYo JSON 中数字字段可能为字符串或整数的情况。
-pub(crate) fn de_u64_lenient<'de, D>(de: D) -> std::result::Result<u64, D::Error>
+/// 兼容 JSON 中数字字段可能为字符串、整数或 null 的情况。
+pub fn de_u64_lenient<'de, D>(de: D) -> std::result::Result<u64, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -123,6 +122,10 @@ pub struct HypGame {
     pub biz: String,
     #[serde(default)]
     pub display: Option<HypGameDisplay>,
+    #[serde(default)]
+    pub reservation: Option<serde_json::Value>,
+    #[serde(default)]
+    pub display_status: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -133,6 +136,10 @@ pub struct HypGameDisplay {
     pub background: Option<HypImage>,
     #[serde(default)]
     pub icon: Option<HypImage>,
+    #[serde(default)]
+    pub thumbnail: Option<HypImage>,
+    #[serde(default)]
+    pub introduction: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -181,6 +188,20 @@ pub struct GameLaunchConfig {
     pub exe_file_name: String,
     #[serde(default)]
     pub installation_dir: String,
+    #[serde(default)]
+    pub default_download_mode: String,
+    #[serde(default)]
+    pub enable_dx_switch: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BranchCategory {
+    #[serde(default)]
+    pub category_id: String,
+    #[serde(default)]
+    pub matching_field: String,
+    #[serde(default, rename = "type")]
+    pub category_type: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -200,6 +221,8 @@ pub struct BranchDetail {
     pub tag: String,
     #[serde(default)]
     pub diff_tags: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<BranchCategory>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -266,13 +289,13 @@ struct PackagesResp {
     game_packages: Vec<GamePackageEntry>,
 }
 
-/// 单个区服一次性聚合的元数据快照。
-#[derive(Debug, Clone, Default)]
-pub struct RegionSnapshot {
-    pub branches: BTreeMap<GameKind, GameBranch>,
-    pub packages: BTreeMap<GameKind, GamePackageEntry>,
-    pub background_urls: BTreeMap<GameKind, String>,
-    pub icon_urls: BTreeMap<GameKind, String>,
+/// 单个区服的完整官方 HYP 目录快照（用于自动解析全部米哈游游戏）。
+#[derive(Debug, Clone)]
+pub struct HypRegionCatalog {
+    pub region: Region,
+    pub games: Vec<HypGame>,
+    pub launch_configs: Vec<GameLaunchConfig>,
+    pub branches: Vec<GameBranch>,
 }
 
 #[derive(Clone)]
@@ -286,11 +309,25 @@ impl HypClient {
     }
 
     pub async fn get_games(&self, region: Region) -> Result<Vec<HypGame>> {
-        let url = format!(
-            "{}/getGames?launcher_id={}&language={}",
+        self.get_games_from(
             region.hyp_api_base(),
             region.hyp_launcher_id(),
-            region.language_param()
+            region.language_param(),
+        )
+        .await
+    }
+
+    pub async fn get_games_from(
+        &self,
+        base_url: &str,
+        launcher_id: &str,
+        language: &str,
+    ) -> Result<Vec<HypGame>> {
+        let url = format!(
+            "{}/getGames?launcher_id={}&language={}",
+            base_url.trim_end_matches('/'),
+            launcher_id,
+            language
         );
         let env: HypEnvelope<GamesResp> = get_json_with_retry(&self.client, &url, &[]).await?;
         Ok(env.into_data()?.games)
@@ -308,20 +345,38 @@ impl HypClient {
     }
 
     pub async fn get_game_configs(&self, region: Region) -> Result<Vec<GameLaunchConfig>> {
+        self.get_game_configs_from(region.hyp_api_base(), region.hyp_launcher_id())
+            .await
+    }
+
+    pub async fn get_game_configs_from(
+        &self,
+        base_url: &str,
+        launcher_id: &str,
+    ) -> Result<Vec<GameLaunchConfig>> {
         let url = format!(
             "{}/getGameConfigs?launcher_id={}",
-            region.hyp_api_base(),
-            region.hyp_launcher_id()
+            base_url.trim_end_matches('/'),
+            launcher_id
         );
         let env: HypEnvelope<ConfigsResp> = get_json_with_retry(&self.client, &url, &[]).await?;
         Ok(env.into_data()?.launch_configs)
     }
 
     pub async fn get_game_branches(&self, region: Region) -> Result<Vec<GameBranch>> {
+        self.get_game_branches_from(region.hyp_api_base(), region.hyp_launcher_id())
+            .await
+    }
+
+    pub async fn get_game_branches_from(
+        &self,
+        base_url: &str,
+        launcher_id: &str,
+    ) -> Result<Vec<GameBranch>> {
         let url = format!(
             "{}/getGameBranches?launcher_id={}",
-            region.hyp_api_base(),
-            region.hyp_launcher_id()
+            base_url.trim_end_matches('/'),
+            launcher_id
         );
         let env: HypEnvelope<BranchesResp> = get_json_with_retry(&self.client, &url, &[]).await?;
         Ok(env.into_data()?.game_branches)
@@ -337,35 +392,73 @@ impl HypClient {
         Ok(env.into_data()?.game_packages)
     }
 
-    pub async fn fetch_branch_for(&self, id: GameId) -> Result<GameBranch> {
-        let meta = id.meta();
-        let branches = self.get_game_branches(id.region).await?;
+    pub async fn fetch_branch_by_id(
+        &self,
+        region: Region,
+        hyp_game_id: &str,
+        biz: &str,
+    ) -> Result<GameBranch> {
+        let branches = self.get_game_branches(region).await?;
         branches
             .into_iter()
-            .find(|b| b.game.id == meta.hyp_game_id)
-            .ok_or_else(|| CoreError::RemoteNotFound(format!("未找到 {} 的分支信息", meta.biz)))
+            .find(|b| b.game.id == hyp_game_id)
+            .ok_or_else(|| CoreError::RemoteNotFound(format!("未找到 {biz} 的分支信息")))
     }
 
-    pub async fn fetch_package_for(&self, id: GameId) -> Result<GamePackageEntry> {
-        let meta = id.meta();
-        let pkgs = self.get_game_packages(id.region).await?;
+    pub async fn fetch_package_by_id(
+        &self,
+        region: Region,
+        hyp_game_id: &str,
+        biz: &str,
+    ) -> Result<GamePackageEntry> {
+        let pkgs = self.get_game_packages(region).await?;
         pkgs.into_iter()
-            .find(|p| p.game.id == meta.hyp_game_id)
-            .ok_or_else(|| CoreError::RemoteNotFound(format!("未找到 {} 的包信息", meta.biz)))
+            .find(|p| p.game.id == hyp_game_id)
+            .ok_or_else(|| CoreError::RemoteNotFound(format!("未找到 {biz} 的包信息")))
     }
 
-    /// 拉取单个区服的版本分支信息（按 hyp_game_id 精确匹配）。
-    pub async fn fetch_region_snapshot(&self, region: Region) -> Result<RegionSnapshot> {
-        let branches = self.get_game_branches(region).await?;
-        let mut snap = RegionSnapshot::default();
+    pub async fn fetch_region_catalog(&self, region: Region) -> Result<HypRegionCatalog> {
+        self.fetch_region_catalog_from(
+            region.hyp_api_base(),
+            region.hyp_launcher_id(),
+            region.language_param(),
+            region,
+        )
+        .await
+    }
 
-        for kind in GameKind::ALL {
-            let meta = GameId::new(*kind, region).meta();
-            if let Some(br) = branches.iter().find(|b| b.game.id == meta.hyp_game_id) {
-                snap.branches.insert(*kind, br.clone());
+    pub async fn fetch_region_catalog_from(
+        &self,
+        base_url: &str,
+        launcher_id: &str,
+        language: &str,
+        region: Region,
+    ) -> Result<HypRegionCatalog> {
+        let (games, configs_res, branches_res) = tokio::join!(
+            self.get_games_from(base_url, launcher_id, language),
+            self.get_game_configs_from(base_url, launcher_id),
+            self.get_game_branches_from(base_url, launcher_id),
+        );
+        let games = games?;
+        let launch_configs = match configs_res {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("拉取 {} getGameConfigs 失败，将仅使用基础信息: {e}", region.display_name());
+                Vec::new()
             }
-        }
-
-        Ok(snap)
+        };
+        let branches = match branches_res {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("拉取 {} getGameBranches 失败: {e}", region.display_name());
+                Vec::new()
+            }
+        };
+        Ok(HypRegionCatalog {
+            region,
+            games,
+            launch_configs,
+            branches,
+        })
     }
 }

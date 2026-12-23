@@ -1,43 +1,53 @@
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::api::hyp::de_u64_lenient;
 use crate::api::{HypClient, PackageFile};
 use crate::downloader::{DownloadControl, TaskPhase, TransferProgress, md5_file_hex};
 use crate::error::{CoreError, Result};
-use crate::game::{GameConfigIni, GameId};
+use crate::game::{GameConfigIni, HypGameTarget};
 
-/// 当某个分支未提供 Sophon 清单时，回退使用 `getGamePackages` 归档下载并调用 `7z` 解压。
-pub async fn install_from_packages<F>(
+/// 通用的归档下载条目（适用于 HYP 归档回退、鹰角终末地以及自定义 JSON 清单）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveDownloadItem {
+    pub url: String,
+    #[serde(default)]
+    pub md5: String,
+    #[serde(default, deserialize_with = "de_u64_lenient")]
+    pub size: u64,
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+/// 从 URL 中剥离 `?query` 和 `#fragment` 后提取安全文件名。
+pub fn filename_from_url(url: &str) -> &str {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    without_query
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && !s.contains(".."))
+        .unwrap_or("archive.bin")
+}
+
+/// 通用分卷/独立归档下载并调用 `7z` 解压引擎。
+pub async fn download_and_extract_archives<F>(
     client: &reqwest::Client,
-    id: GameId,
+    files: &[ArchiveDownloadItem],
     game_dir: &Path,
-    voice_langs: &[String],
+    version_label: &str,
     control: &Arc<DownloadControl>,
     mut on_progress: F,
-) -> Result<String>
+) -> Result<()>
 where
     F: FnMut(TransferProgress) + Send,
 {
-    let hyp = HypClient::new(client.clone());
-    let entry = hyp.fetch_package_for(id).await?;
-    let major = entry
-        .main
-        .and_then(|m| m.major)
-        .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 缺少可下载包", id.biz())))?;
-
-    let mut files: Vec<PackageFile> = major.game_pkgs;
-    for audio in major.audio_pkgs {
-        if audio
-            .language
-            .as_deref()
-            .is_some_and(|l| voice_langs.iter().any(|v| v.eq_ignore_ascii_case(l)))
-        {
-            files.push(audio);
-        }
+    if files.is_empty() {
+        return Err(CoreError::RemoteNotFound("未提供任何可下载归档文件".into()));
     }
 
     std::fs::create_dir_all(game_dir).map_err(|e| CoreError::io_path(game_dir, e))?;
@@ -48,11 +58,10 @@ where
 
     for (idx, pkg) in files.iter().enumerate() {
         let filename = pkg
-            .url
-            .rsplit('/')
-            .next()
+            .filename
+            .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or("archive.bin");
+            .unwrap_or_else(|| filename_from_url(&pkg.url));
         let dest = game_dir.join(filename);
         download_with_resume(
             client,
@@ -100,17 +109,63 @@ where
         let _ = std::fs::remove_file(path);
     }
 
-    GameConfigIni::update_for_game(game_dir, id.meta(), &major.version)?;
-
     on_progress(TransferProgress {
         phase: TaskPhase::Completed,
-        message: format!("已完成归档安装 ({})", major.version),
+        message: format!("已完成归档安装 ({version_label})"),
         downloaded_bytes: total_bytes,
         total_bytes,
         completed_items: 1,
         total_items: 1,
         speed_bps: 0.0,
     });
+    Ok(())
+}
+
+/// 当某个 HYP 分支未提供 Sophon 清单时，回退使用 `getGamePackages` 归档下载并调用 `7z` 解压。
+pub async fn install_from_hyp_packages<F>(
+    client: &reqwest::Client,
+    target: &HypGameTarget,
+    game_dir: &Path,
+    voice_langs: &[String],
+    control: &Arc<DownloadControl>,
+    on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(TransferProgress) + Send,
+{
+    let hyp = HypClient::new(client.clone());
+    let entry = hyp
+        .fetch_package_by_id(target.region, &target.hyp_game_id, &target.biz)
+        .await?;
+    let major = entry
+        .main
+        .and_then(|m| m.major)
+        .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 缺少可下载包", target.biz)))?;
+
+    let mut files: Vec<PackageFile> = major.game_pkgs;
+    for audio in major.audio_pkgs {
+        if audio
+            .language
+            .as_deref()
+            .is_some_and(|l| voice_langs.iter().any(|v| v.eq_ignore_ascii_case(l)))
+        {
+            files.push(audio);
+        }
+    }
+
+    let items: Vec<ArchiveDownloadItem> = files
+        .into_iter()
+        .map(|f| ArchiveDownloadItem {
+            url: f.url,
+            md5: f.md5,
+            size: f.size,
+            filename: None,
+        })
+        .collect();
+
+    download_and_extract_archives(client, &items, game_dir, &major.version, control, on_progress)
+        .await?;
+    GameConfigIni::update_for_hyp_target(game_dir, target, &major.version)?;
     Ok(major.version)
 }
 
@@ -188,6 +243,24 @@ where
     file.flush()
         .await
         .map_err(|e| CoreError::io_path(dest, e))?;
+
+    if !expected_md5.is_empty() {
+        let path_clone = dest.to_path_buf();
+        let actual = tokio::task::spawn_blocking(move || md5_file_hex(&path_clone))
+            .await
+            .map_err(|e| CoreError::Other(e.to_string()))??;
+        if !actual.eq_ignore_ascii_case(expected_md5) {
+            return Err(CoreError::ChecksumMismatch {
+                item: dest
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("archive")
+                    .to_string(),
+                expected: expected_md5.to_string(),
+                actual,
+            });
+        }
+    }
     Ok(())
 }
 

@@ -68,6 +68,15 @@ pub enum CoreError {
     Cancelled,
 
     #[error("{0}")]
+    UnsupportedOperation(String),
+
+    #[error("模块配置无效 ({source_name}): {message}")]
+    InvalidModuleConfig {
+        source_name: String,
+        message: String,
+    },
+
+    #[error("{0}")]
     Other(String),
 }
 

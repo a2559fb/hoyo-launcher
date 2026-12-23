@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::{CoreError, Result};
-use crate::game::{GameId, GameKind, Region, resolve_game_dir};
+use crate::game::{GameId, Region, resolve_game_dir};
+use crate::module::{GameDescriptor, GameKey, GameRegistry};
 use crate::paths::LauncherPaths;
 
 /// Wine Prefix 组织策略：默认按游戏隔离，也支持合并共用。
@@ -67,7 +68,10 @@ pub struct AppConfig {
     pub close_on_launch: bool,
     pub reopen_on_game_exit: bool,
     pub default_voice_langs: Vec<String>,
-    pub games: BTreeMap<GameKind, GameSettings>,
+    /// 自定义主页展示的游戏键列表（有序）；`None` 时仅展示主动适配与自定义游戏。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_games: Option<Vec<GameKey>>,
+    pub games: BTreeMap<GameKey, GameSettings>,
 }
 
 impl AppConfig {
@@ -84,6 +88,7 @@ impl AppConfig {
             close_on_launch: false,
             reopen_on_game_exit: true,
             default_voice_langs: vec!["zh-cn".to_string()],
+            visible_games: None,
             games: BTreeMap::new(),
         }
     }
@@ -108,11 +113,42 @@ impl AppConfig {
         if cfg.download_concurrency == 0 {
             cfg.download_concurrency = 8;
         }
-        // 崩坏3禁止合并储存。
-        if let Some(bh3) = cfg.games.get_mut(&GameKind::Honkai3) {
+        cfg.migrate_legacy();
+        Ok(cfg)
+    }
+
+    /// 兼容旧版本 `config.toml` 字段与键名（`honkai3` -> `bh3`，`zzz_dx12` / `use_umu_steam` -> `options`）。
+    fn migrate_legacy(&mut self) {
+        let legacy_key = GameKey::new("honkai3");
+        let bh3_key = GameKey::new("bh3");
+        let mut migrated_bh3_with_custom_dir = false;
+
+        if let Some(legacy_bh3) = self.games.remove(&legacy_key) {
+            migrated_bh3_with_custom_dir = !legacy_bh3.custom_dirs.is_empty();
+            self.games.entry(bh3_key.clone()).or_insert(legacy_bh3);
+        }
+        if let Some(bh3) = self.games.get_mut(&bh3_key) {
+            // 崩坏3国服与国际服版本不同步，强制保持独立目录。
             bh3.storage_mode = StorageMode::Separate;
         }
-        Ok(cfg)
+        if let Some(ref mut vis) = self.visible_games {
+            for k in vis.iter_mut() {
+                if k == &legacy_key {
+                    *k = bh3_key.clone();
+                }
+            }
+        } else if migrated_bh3_with_custom_dir {
+            self.visible_games = Some(vec![
+                GameKey::new("genshin"),
+                GameKey::new("starrail"),
+                GameKey::new("zzz"),
+                bh3_key,
+            ]);
+        }
+
+        for gs in self.games.values_mut() {
+            gs.migrate_legacy_options();
+        }
     }
 
     /// 通过同目录临时文件 + rename 原子保存配置，防止异常退出损坏文件。
@@ -128,64 +164,110 @@ impl AppConfig {
         Ok(())
     }
 
-    pub fn game_settings(&self, kind: GameKind) -> GameSettings {
+    pub fn game_settings(&self, key: &GameKey) -> GameSettings {
         self.games
-            .get(&kind)
+            .get(key)
             .cloned()
-            .unwrap_or_else(|| GameSettings::default_for(kind, &self.default_voice_langs))
+            .unwrap_or_else(|| GameSettings::default_for(Region::Cn, &self.default_voice_langs))
     }
 
-    pub fn game_settings_mut(&mut self, kind: GameKind) -> &mut GameSettings {
+    pub fn game_settings_for_desc(&self, desc: &GameDescriptor) -> GameSettings {
+        let mut gs = self
+            .games
+            .get(&desc.key)
+            .cloned()
+            .unwrap_or_else(|| {
+                GameSettings::default_for(desc.default_region(), &self.default_voice_langs)
+            });
+        if !desc.supports_region(gs.active_region) {
+            gs.active_region = desc.default_region();
+        }
+        gs
+    }
+
+    pub fn game_settings_mut(&mut self, key: &GameKey) -> &mut GameSettings {
         let defaults = self.default_voice_langs.clone();
         self.games
-            .entry(kind)
-            .or_insert_with(|| GameSettings::default_for(kind, &defaults))
+            .entry(key.clone())
+            .or_insert_with(|| GameSettings::default_for(Region::Cn, &defaults))
     }
 
-    pub fn effective_storage_mode(&self, kind: GameKind) -> StorageMode {
-        if !kind.supports_region_switch() {
+    pub fn effective_storage_mode(&self, desc: &GameDescriptor) -> StorageMode {
+        if !desc.capabilities.supports_region_switch {
             return StorageMode::Separate;
         }
-        self.game_settings(kind).storage_mode
+        self.game_settings_for_desc(desc).storage_mode
     }
 
-    pub fn resolve_game_dir(&self, id: GameId) -> PathBuf {
-        let gs = self.game_settings(id.kind);
-        let merged = matches!(self.effective_storage_mode(id.kind), StorageMode::Merged);
-        let custom = gs.custom_dirs.get(&id.region).map(PathBuf::as_path);
-        resolve_game_dir(&self.games_dir, id, merged, custom)
+    pub fn resolve_game_dir(&self, desc: &GameDescriptor, region: Region) -> PathBuf {
+        let gs = self.game_settings_for_desc(desc);
+        let merged = matches!(self.effective_storage_mode(desc), StorageMode::Merged);
+        let custom = gs.custom_dirs.get(&region).map(PathBuf::as_path);
+        resolve_game_dir(
+            &self.games_dir,
+            &desc.dir_name,
+            region,
+            desc.capabilities.supports_region_switch,
+            merged,
+            custom,
+        )
     }
 
-    pub fn resolve_prefix_dir(&self, kind: GameKind) -> PathBuf {
-        if let Some(custom) = self.game_settings(kind).prefix_override {
+    pub fn resolve_prefix_dir(&self, desc: &GameDescriptor) -> PathBuf {
+        if let Some(custom) = self.game_settings_for_desc(desc).prefix_override {
             return custom;
         }
         match self.prefix_mode {
-            PrefixMode::PerGame => self.prefixes_dir.join(kind.dir_name()),
+            PrefixMode::PerGame => self.prefixes_dir.join(&desc.dir_name),
             PrefixMode::Shared => self.prefixes_dir.join("shared"),
         }
     }
 
-    pub fn set_custom_game_dir(&mut self, id: GameId, dir: PathBuf) {
-        self.game_settings_mut(id.kind)
+    pub fn set_custom_game_dir(&mut self, id: &GameId, dir: PathBuf) {
+        self.game_settings_mut(&id.key)
             .custom_dirs
             .insert(id.region, dir);
     }
 
-    pub fn clear_custom_game_dir(&mut self, id: GameId) {
-        self.game_settings_mut(id.kind)
+    pub fn clear_custom_game_dir(&mut self, id: &GameId) {
+        self.game_settings_mut(&id.key)
             .custom_dirs
             .remove(&id.region);
     }
 
-    pub fn effective_proton_override(&self, kind: GameKind) -> Option<&Path> {
+    pub fn effective_proton_override(&self, key: &GameKey) -> Option<&Path> {
         self.games
-            .get(&kind)
+            .get(key)
             .and_then(|g| g.proton_override.as_deref())
             .or(match &self.proton_policy {
                 ProtonPolicy::Auto => None,
                 ProtonPolicy::Specific(p) => Some(p.as_path()),
             })
+    }
+
+    pub fn set_game_visible(&mut self, registry: &GameRegistry, key: &GameKey, visible: bool) {
+        let mut list = registry.resolve_visible_games(self.visible_games.as_deref());
+        if visible {
+            if !list.contains(key) && registry.get(key).is_some() {
+                list.push(key.clone());
+            }
+        } else {
+            list.retain(|k| k != key);
+        }
+        self.visible_games = Some(list);
+    }
+
+    pub fn move_visible_game(&mut self, registry: &GameRegistry, key: &GameKey, delta: isize) {
+        let mut list = registry.resolve_visible_games(self.visible_games.as_deref());
+        let Some(idx) = list.iter().position(|k| k == key) else {
+            return;
+        };
+        let target = idx as isize + delta;
+        if target < 0 || target >= list.len() as isize {
+            return;
+        }
+        list.swap(idx, target as usize);
+        self.visible_games = Some(list);
     }
 }
 
@@ -202,20 +284,26 @@ pub struct GameSettings {
     pub storage_mode: StorageMode,
     pub custom_dirs: BTreeMap<Region, PathBuf>,
     pub voice_langs: Vec<String>,
-    pub zzz_dx12: bool,
+    /// 模块声明的布尔开关（如 `dx12`、`use_umu_steam` 以及自定义游戏的 `[[options]]`）。
+    pub options: BTreeMap<String, bool>,
     pub proton_override: Option<PathBuf>,
     pub prefix_override: Option<PathBuf>,
     pub gamemode_override: Option<bool>,
     pub gpu_override: Option<GpuMode>,
-    pub use_umu_steam: bool,
     pub extra_args: String,
     pub extra_env: BTreeMap<String, String>,
+    /// 兼容旧配置文件的迁移字段，加载后自动迁入 `options` 且不再写回。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zzz_dx12: Option<bool>,
+    /// 兼容旧配置文件的迁移字段，加载后自动迁入 `options` 且不再写回。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_umu_steam: Option<bool>,
 }
 
 impl GameSettings {
-    pub fn default_for(_kind: GameKind, default_voice_langs: &[String]) -> Self {
+    pub fn default_for(default_region: Region, default_voice_langs: &[String]) -> Self {
         Self {
-            active_region: Region::Cn,
+            active_region: default_region,
             storage_mode: StorageMode::Separate,
             custom_dirs: BTreeMap::new(),
             voice_langs: if default_voice_langs.is_empty() {
@@ -223,20 +311,40 @@ impl GameSettings {
             } else {
                 default_voice_langs.to_vec()
             },
-            zzz_dx12: false,
+            options: BTreeMap::new(),
             proton_override: None,
             prefix_override: None,
             gamemode_override: None,
             gpu_override: None,
-            use_umu_steam: true,
             extra_args: String::new(),
             extra_env: BTreeMap::new(),
+            zzz_dx12: None,
+            use_umu_steam: None,
         }
+    }
+
+    pub fn migrate_legacy_options(&mut self) {
+        if let Some(dx12) = self.zzz_dx12.take() {
+            self.options.entry("dx12".to_string()).or_insert(dx12);
+        }
+        if let Some(umu_steam) = self.use_umu_steam.take() {
+            self.options
+                .entry("use_umu_steam".to_string())
+                .or_insert(umu_steam);
+        }
+    }
+
+    pub fn bool_option(&self, key: &str, default: bool) -> bool {
+        self.options.get(key).copied().unwrap_or(default)
+    }
+
+    pub fn set_bool_option(&mut self, key: impl Into<String>, value: bool) {
+        self.options.insert(key.into(), value);
     }
 }
 
 impl Default for GameSettings {
     fn default() -> Self {
-        Self::default_for(GameKind::Genshin, &["zh-cn".to_string()])
+        Self::default_for(Region::Cn, &["zh-cn".to_string()])
     }
 }

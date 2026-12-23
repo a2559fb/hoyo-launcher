@@ -5,7 +5,12 @@
 ## 主要特性
 
 - **统一运行时管理**：默认共用系统 `dwproton`，未安装时自动按 `系统 dwproton → 系统其他 Proton → 启动器受管 dwproton → 自动下载` 顺序解析；暂不直接调用原生 Wine。
-- **双服与四款游戏支持**：原神、崩坏：星穹铁道、绝区零、崩坏3 的国服（`hyp-api.mihoyo.com`）与国际服（`sg-hyp-api.hoyoverse.com`）。
+- **模块化游戏支持（4 层架构）**：
+  1. **主动适配**：项目本身维护原神、崩坏：星穹铁道、绝区零（双服合并切换、Sophon 流式下载、预下载、绝区零 DX12）。
+  2. **米哈游官方自动解析**：自动同步官方 HYP 目录（崩坏3、星布谷地、崩坏：因缘精灵及未来新作），未专精游戏直通 `dwproton + umu-run`（无额外专用配置），资源全走官方途径。
+  3. **第三方厂商适配**：内置明日方舟：终末地（鹰角网络 / Gryphline 官方接口 + 分卷归档下载）。
+  4. **用户手动配置**：支持 TOML 配置文件（`games.d/*.toml`）、外部可执行插件协议（`plugins/*`）及 `hoyo-core::GameModule` Rust crate 扩展。
+- **自定义主页游戏列表**：默认仅展示核心三作与用户自定义游戏，可在侧边栏底部「管理游戏库」中自由勾选与排序，并内置鸣潮、异环、白银之城与通用 TOML 模板。
 - **边下载边解压与预下载**：基于 Sophon 分块清单，下载 zstd 压缩块后在内存解压并校验 MD5，直接按偏移写入目标文件；支持暂停/继续/取消、断点续传、预下载与应用预下载。若分支无 Sophon 清单则回退到 `getGamePackages` 归档安装。
 - **国服 / 国际服合并储存与一键切换**：原神、星穹铁道、绝区零支持通过同级 `.region_cache` 目录实现差分切换（原神自动原子重命名 `YuanShen_Data` ↔ `GenshinImpact_Data`）；崩坏3因双端版本长期不同步，强制保持独立目录。
 - **绝区零 DX12 启动**：内置 `-use-d3d12` 开关。
@@ -34,8 +39,9 @@ cargo build --release
 # 启动图形界面
 ./target/release/hoyo-launcher
 
-# 命令行环境诊断
+# 命令行环境与模块诊断
 ./target/release/hoyo-launcher --print-env
+./target/release/hoyo-launcher --list-games
 ./target/release/hoyo-launcher --check-api
 
 # 运行独立测试套件
@@ -67,4 +73,5 @@ cargo test --workspace
 ## 更多文档
 
 - [架构设计与两项合并评估](docs/architecture.md)
+- [游戏模块体系与自定义/插件扩展指南](docs/game-modules.md)
 - [日常使用指南](docs/usage.md)

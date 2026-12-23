@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/hoyo-core",
+    "crates/hoyo-games",
     "crates/hoyo-ui",
     "tests",
 ]
@@ -36,3 +37,4 @@ libadwaita = { version = "0.8", features = ["v1_6"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 tempfile = "3"
 hoyo-core = { path = "crates/hoyo-core" }
+hoyo-games = { path = "crates/hoyo-games" }

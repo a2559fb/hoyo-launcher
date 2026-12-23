@@ -1,0 +1,34 @@
+# 异环 (Neverness to Everness / NTE) 自定义游戏配置模板
+#
+# 使用方式：复制到 ~/.config/hoyo-launcher/games.d/nte.toml，
+# 然后在「管理游戏库 → 自定义 / 插件 → 重载」生效。
+#
+# 导入目录：在主界面「存储与区服 → 安装目录」点击「导入 / 指定…」，
+# 选择游戏安装根目录。若目录层级不同，请按实际情况调整 exe_name：
+# - 常见客户端路径："Client/WindowsNoEditor/HT/Binaries/Win64/HTGame.exe"
+# - 精简目录层级："HT/Binaries/Win64/HTGame.exe"
+#
+# 提示：异环依赖 ACE 反作弊，建议使用较新的 dwproton 运行；
+# 游戏更新建议配合官方启动器或通过外部插件协议（plugins/*）对接社区工具。
+
+key = "nte"
+display_name = "异环"
+english_name = "Neverness to Everness"
+publisher = "Hotta Studio"
+dir_name = "NevernessToEverness"
+icon_name = "applications-games-symbolic"
+umu_game_id = "0"
+exe_name = "Client/WindowsNoEditor/HT/Binaries/Win64/HTGame.exe"
+default_args = ""
+
+# 可选：自定义背景图（本地绝对路径或 https:// 图片链接）
+# background = "/path/to/nte-bg.webp"
+
+[[options]]
+key = "d3d11"
+title = "启用 DirectX 11 模式"
+subtitle = "附加 -d3d11 启动参数（社区反馈中端显卡更稳定）"
+default = false
+show_in_main_view = true
+main_view_group = "图形渲染"
+arg_when_true = "-d3d11"

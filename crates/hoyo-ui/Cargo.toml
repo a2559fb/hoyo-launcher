@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 hoyo-core.workspace = true
+hoyo-games.workspace = true
 gtk4.workspace = true
 libadwaita.workspace = true
 async-channel.workspace = true

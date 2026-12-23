@@ -15,8 +15,37 @@ use crate::downloader::{
 };
 use crate::error::{CoreError, Result};
 use crate::game::{
-    GameConfigIni, GameId, GameKind, Region, region_cache_root, write_merged_active_region,
+    GameConfigIni, HypGameTarget, Region, region_cache_root, write_merged_active_region,
 };
+use crate::module::GameKey;
+
+/// 描述某个游戏国服 ↔ 国际服合并切换所需的元数据（不再硬编码特定游戏名）。
+#[derive(Debug, Clone)]
+pub struct RegionSwitchSpec {
+    pub game_key: GameKey,
+    pub dir_name: String,
+    pub display_name: String,
+    pub cn: HypGameTarget,
+    pub global: HypGameTarget,
+    /// 可选：需要原子重命名的数据目录对，例如原神为 `("YuanShen_Data", "GenshinImpact_Data")`。
+    pub data_dir_pair: Option<(String, String)>,
+}
+
+impl RegionSwitchSpec {
+    pub fn target_for(&self, region: Region) -> &HypGameTarget {
+        match region {
+            Region::Global => &self.global,
+            Region::Cn | Region::Default => &self.cn,
+        }
+    }
+
+    pub fn data_dir_for(&self, region: Region) -> Option<&str> {
+        self.data_dir_pair.as_ref().map(|(cn_dir, gl_dir)| match region {
+            Region::Global => gl_dir.as_str(),
+            Region::Cn | Region::Default => cn_dir.as_str(),
+        })
+    }
+}
 
 /// 切换结果摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +73,7 @@ pub struct SwitchPlan {
 
 async fn fetch_region_sources<F>(
     client: &reqwest::Client,
-    kind: GameKind,
+    spec: &RegionSwitchSpec,
     from: Region,
     to: Region,
     voice_langs: &[String],
@@ -54,12 +83,6 @@ async fn fetch_region_sources<F>(
 where
     F: FnMut(TransferProgress) + Send,
 {
-    if !kind.supports_region_switch() {
-        return Err(CoreError::RegionSwitchUnsupported(
-            kind.display_name().to_string(),
-        ));
-    }
-
     if let Some(ctrl) = control {
         ctrl.wait_if_paused_or_cancelled().await?;
     }
@@ -74,16 +97,18 @@ where
     });
 
     let hyp = HypClient::new(client.clone());
-    let from_id = GameId::new(kind, from);
-    let to_id = GameId::new(kind, to);
-    let (from_br, to_br) =
-        tokio::try_join!(hyp.fetch_branch_for(from_id), hyp.fetch_branch_for(to_id))?;
+    let from_target = spec.target_for(from);
+    let to_target = spec.target_for(to);
+    let (from_br, to_br) = tokio::try_join!(
+        hyp.fetch_branch_by_id(from, &from_target.hyp_game_id, &from_target.biz),
+        hyp.fetch_branch_by_id(to, &to_target.hyp_game_id, &to_target.biz),
+    )?;
     let from_main = from_br
         .main
-        .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 缺少 main 分支", from_id.biz())))?;
+        .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 缺少 main 分支", from_target.biz)))?;
     let to_main = to_br
         .main
-        .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 缺少 main 分支", to_id.biz())))?;
+        .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 缺少 main 分支", to_target.biz)))?;
 
     if from_main.tag != to_main.tag {
         let (cn, global) = if from == Region::Cn {
@@ -176,7 +201,7 @@ where
 /// 只读干跑：拉取双端基础清单并与本地磁盘及 `.region_cache` 对比，估算切换开销。
 pub async fn plan_region_switch(
     client: &reqwest::Client,
-    kind: GameKind,
+    spec: &RegionSwitchSpec,
     from: Region,
     to: Region,
     games_dir: &Path,
@@ -185,9 +210,9 @@ pub async fn plan_region_switch(
 ) -> Result<SwitchPlan> {
     let mut noop = |_| {};
     let (version, from_sources, to_sources) =
-        fetch_region_sources(client, kind, from, to, voice_langs, None, &mut noop).await?;
+        fetch_region_sources(client, spec, from, to, voice_langs, None, &mut noop).await?;
     compute_switch_plan(
-        kind,
+        spec,
         from,
         to,
         &version,
@@ -200,7 +225,7 @@ pub async fn plan_region_switch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn compute_switch_plan(
-    kind: GameKind,
+    spec: &RegionSwitchSpec,
     from: Region,
     to: Region,
     version: &str,
@@ -209,9 +234,9 @@ pub fn compute_switch_plan(
     from_sources: &[AssetSource],
     to_sources: &[AssetSource],
 ) -> Result<SwitchPlan> {
-    let from_map = index_assets(kind, from, from_sources);
-    let to_map = index_assets(kind, to, to_sources);
-    let cache_to = region_cache_root(games_dir, kind).join(to.slug());
+    let from_map = index_assets(spec, from, from_sources);
+    let to_map = index_assets(spec, to, to_sources);
+    let cache_to = region_cache_root(games_dir, &spec.dir_name).join(to.slug());
 
     let mut shared_files = 0usize;
     let mut stashed_files = 0usize;
@@ -286,7 +311,7 @@ pub fn compute_switch_plan(
 #[allow(clippy::too_many_arguments)]
 pub async fn switch_region<F>(
     client: &reqwest::Client,
-    kind: GameKind,
+    spec: &RegionSwitchSpec,
     from: Region,
     to: Region,
     games_dir: &Path,
@@ -300,12 +325,6 @@ pub async fn switch_region<F>(
 where
     F: FnMut(TransferProgress) + Send,
 {
-    if !kind.supports_region_switch() {
-        return Err(CoreError::RegionSwitchUnsupported(
-            kind.display_name().to_string(),
-        ));
-    }
-
     on_progress(TransferProgress {
         phase: TaskPhase::SwitchingRegion,
         message: "正在检查双端版本与资源清单".into(),
@@ -318,7 +337,7 @@ where
 
     let (version, from_sources, to_sources) = fetch_region_sources(
         client,
-        kind,
+        spec,
         from,
         to,
         voice_langs,
@@ -329,7 +348,7 @@ where
 
     switch_region_with_sources(
         client,
-        kind,
+        spec,
         from,
         to,
         &version,
@@ -345,11 +364,11 @@ where
     .await
 }
 
-/// 将原神 `YuanShen_Data/` 与 `GenshinImpact_Data/` 映射为统一逻辑路径用于跨区差分。
-fn logical_key(kind: GameKind, region: Region, asset_name: &str) -> String {
+/// 将需要原子重命名的数据目录对映射为统一逻辑路径用于跨区差分。
+fn logical_key(spec: &RegionSwitchSpec, region: Region, asset_name: &str) -> String {
     let norm = asset_name.replace('\\', "/");
-    if kind == GameKind::Genshin {
-        let data_prefix = format!("{}/", GameId::new(kind, region).meta().data_dir_name);
+    if let Some(dir_name) = spec.data_dir_for(region) {
+        let data_prefix = format!("{dir_name}/");
         if let Some(rest) = norm.strip_prefix(&data_prefix) {
             return format!("__DATA__/{rest}");
         }
@@ -360,7 +379,7 @@ fn logical_key(kind: GameKind, region: Region, asset_name: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub async fn switch_region_with_sources<F>(
     client: &reqwest::Client,
-    kind: GameKind,
+    spec: &RegionSwitchSpec,
     from: Region,
     to: Region,
     version: &str,
@@ -376,24 +395,18 @@ pub async fn switch_region_with_sources<F>(
 where
     F: FnMut(TransferProgress) + Send,
 {
-    if !kind.supports_region_switch() {
-        return Err(CoreError::RegionSwitchUnsupported(
-            kind.display_name().to_string(),
-        ));
-    }
+    let from_map = index_assets(spec, from, from_sources);
+    let to_map = index_assets(spec, to, to_sources);
 
-    let from_map = index_assets(kind, from, from_sources);
-    let to_map = index_assets(kind, to, to_sources);
-
-    let cache_from = region_cache_root(games_dir, kind).join(from.slug());
-    let cache_to = region_cache_root(games_dir, kind).join(to.slug());
+    let cache_from = region_cache_root(games_dir, &spec.dir_name).join(from.slug());
+    let cache_to = region_cache_root(games_dir, &spec.dir_name).join(to.slug());
     std::fs::create_dir_all(&cache_from).map_err(|e| CoreError::io_path(&cache_from, e))?;
     std::fs::create_dir_all(&cache_to).map_err(|e| CoreError::io_path(&cache_to, e))?;
 
-    // 原神提前校验目标数据目录未冲突，避免暂存后再失败。
-    if kind == GameKind::Genshin {
-        let from_data = game_dir.join(GameId::new(kind, from).meta().data_dir_name);
-        let to_data = game_dir.join(GameId::new(kind, to).meta().data_dir_name);
+    // 若配置了主数据目录对（如原神），提前校验目标数据目录未冲突。
+    if let (Some(from_name), Some(to_name)) = (spec.data_dir_for(from), spec.data_dir_for(to)) {
+        let from_data = game_dir.join(from_name);
+        let to_data = game_dir.join(to_name);
         if from_data.is_dir() && to_data.exists() {
             return Err(CoreError::Other(format!(
                 "目标数据目录已存在，已中止切换以防覆盖：{}",
@@ -402,7 +415,7 @@ where
         }
     }
 
-    // 0. 备份当前区完整的 config.ini（保留 uapc、plugin_*、wpf_version 等字段）。
+    // 0. 备份当前区完整的 config.ini。
     let ini_path = game_dir.join("config.ini");
     let saved_from_ini = cache_from.join("config.ini");
     if ini_path.is_file() {
@@ -438,10 +451,10 @@ where
     }
     let stashed_files = stashed_moves.len();
 
-    // 2. 原神原子重命名主数据目录（YuanShen_Data ↔ GenshinImpact_Data）。
-    if kind == GameKind::Genshin {
-        let from_data = game_dir.join(GameId::new(kind, from).meta().data_dir_name);
-        let to_data = game_dir.join(GameId::new(kind, to).meta().data_dir_name);
+    // 2. 若配置了主数据目录对，原子重命名。
+    if let (Some(from_name), Some(to_name)) = (spec.data_dir_for(from), spec.data_dir_for(to)) {
+        let from_data = game_dir.join(from_name);
+        let to_data = game_dir.join(to_name);
         if from_data.is_dir() && !to_data.exists() {
             if let Err(err) = std::fs::rename(&from_data, &to_data) {
                 rollback_moves(&restored_moves, &renamed_data, &stashed_moves);
@@ -515,12 +528,13 @@ where
     let restored_from_cache = restored_moves.len();
 
     let downloaded_files = missing_to_download.len();
+    let to_target = spec.target_for(to);
     if !missing_to_download.is_empty()
         && let Err(err) = sync_selected_assets(
             client,
             game_dir,
             state_dir,
-            &format!("switch_{}", GameId::new(kind, to).biz()),
+            &format!("switch_{}", to_target.biz),
             version,
             to_sources,
             &missing_to_download,
@@ -539,15 +553,9 @@ where
     if saved_to_ini.is_file() {
         std::fs::copy(&saved_to_ini, &ini_path).map_err(|e| CoreError::io_path(&ini_path, e))?;
     } else {
-        let to_meta = GameId::new(kind, to).meta();
-        let mut ini = GameConfigIni::default();
-        ini.game_version = Some(version.to_string());
-        ini.channel = Some(to_meta.default_channel.to_string());
-        ini.cps = Some(to_meta.default_cps.to_string());
-        ini.sub_channel = Some(to_meta.default_sub_channel.to_string());
-        ini.write(game_dir)?;
+        GameConfigIni::update_for_hyp_target(game_dir, to_target, version)?;
     }
-    write_merged_active_region(games_dir, kind, to)?;
+    write_merged_active_region(games_dir, &spec.dir_name, to)?;
 
     on_progress(TransferProgress {
         phase: TaskPhase::Completed,
@@ -586,18 +594,18 @@ fn rollback_moves(
     }
 }
 
-fn index_assets(
-    kind: GameKind,
+fn index_assets<'a>(
+    spec: &RegionSwitchSpec,
     region: Region,
-    sources: &[AssetSource],
-) -> HashMap<String, &AssetProperty> {
+    sources: &'a [AssetSource],
+) -> HashMap<String, &'a AssetProperty> {
     let mut map = HashMap::new();
     for src in sources {
         for asset in &src.assets {
             if asset.is_directory() {
                 continue;
             }
-            map.insert(logical_key(kind, region, &asset.asset_name), asset);
+            map.insert(logical_key(spec, region, &asset.asset_name), asset);
         }
     }
     map

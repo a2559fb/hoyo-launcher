@@ -5,17 +5,18 @@ use tokio::process::{Child, Command};
 
 use crate::config::{AppConfig, GpuMode};
 use crate::error::{CoreError, Result};
-use crate::game::GameId;
+use crate::game::{GameId, Region};
 use crate::gpu::{GpuInfo, discrete_gpu_env};
+use crate::module::GameModule;
 
 /// 后续扩展点（如 MangoHud 帧率显示、原神解锁帧率等）可实现此 trait。
 pub trait LaunchHook: Send + Sync {
-    fn modify_launch(&self, game_id: GameId, spec: &mut LaunchSpec);
+    fn modify_launch(&self, game_id: &GameId, spec: &mut LaunchSpec);
 }
 
-#[derive(Debug, Clone)]
 pub struct LaunchRequest<'a> {
-    pub game_id: GameId,
+    pub module: &'a dyn GameModule,
+    pub region: Region,
     pub game_dir: &'a Path,
     pub prefix_dir: &'a Path,
     pub proton_path: &'a Path,
@@ -26,9 +27,9 @@ pub struct LaunchRequest<'a> {
     pub log_file: PathBuf,
 }
 
-#[derive(Debug, Clone)]
 pub struct WinecfgRequest<'a> {
-    pub game_id: GameId,
+    pub module: &'a dyn GameModule,
+    pub region: Region,
     pub prefix_dir: &'a Path,
     pub proton_path: &'a Path,
     pub config: &'a AppConfig,
@@ -104,8 +105,12 @@ pub fn detect_gamemoderun() -> Option<PathBuf> {
 
 /// 纯函数构造启动命令与环境变量，便于预览与单元测试。
 pub fn build_launch_spec(req: &LaunchRequest<'_>, hooks: &[&dyn LaunchHook]) -> Result<LaunchSpec> {
-    let meta = req.game_id.meta();
-    let exe_path = req.game_dir.join(meta.exe_name);
+    let desc = req.module.descriptor();
+    let game_id = GameId::new(desc.key.clone(), req.region);
+    let gs = req.config.game_settings_for_desc(&desc);
+    let target = req.module.launch_target(req.region, &gs);
+
+    let exe_path = req.game_dir.join(&target.exe_rel_path);
     if !exe_path.is_file() {
         return Err(CoreError::GameNotInstalled(exe_path));
     }
@@ -116,7 +121,6 @@ pub fn build_launch_spec(req: &LaunchRequest<'_>, hooks: &[&dyn LaunchHook]) -> 
         .or_else(|| which::which("umu-run").ok())
         .ok_or(CoreError::UmuNotFound)?;
 
-    let gs = req.config.game_settings(req.game_id.kind);
     let enable_gamemode = gs.gamemode_override.unwrap_or(req.config.enable_gamemode);
     let gamemode_bin = if enable_gamemode {
         req.gamemode_path
@@ -134,13 +138,11 @@ pub fn build_launch_spec(req: &LaunchRequest<'_>, hooks: &[&dyn LaunchHook]) -> 
 
     args.push(exe_path.to_string_lossy().into_owned());
 
-    // 绝区零 DX12 启动参数（Unity 引擎使用 -use-d3d12）。
     let extra_tokens = split_args(&gs.extra_args);
-    if req.game_id.kind.supports_dx12()
-        && gs.zzz_dx12
-        && !extra_tokens.iter().any(|a| a == "-use-d3d12")
-    {
-        args.push("-use-d3d12".into());
+    for mod_arg in target.extra_args {
+        if !extra_tokens.iter().any(|a| a == &mod_arg) {
+            args.push(mod_arg);
+        }
     }
     args.extend(extra_tokens);
 
@@ -153,15 +155,15 @@ pub fn build_launch_spec(req: &LaunchRequest<'_>, hooks: &[&dyn LaunchHook]) -> 
         "WINEPREFIX".into(),
         req.prefix_dir.to_string_lossy().into_owned(),
     );
-    env.insert("GAMEID".into(), meta.umu_game_id.into());
+    env.insert("GAMEID".into(), target.umu_game_id);
     env.insert("STORE".into(), "none".into());
     env.insert("PROTON_VERB".into(), "waitforexitandrun".into());
 
-    // 显式注入 dwproton 针对 miHoYo 游戏的通用修复环境变量，确保
-    // 国服原神 (YuanShen.exe)、星穹铁道及回退其他 Proton 时同样生效。
-    if gs.use_umu_steam {
-        env.insert("UMU_USE_STEAM".into(), "1".into());
-        env.insert("WINE_DISABLE_VULKAN_OPWR".into(), "1".into());
+    // 模块自身声明的环境变量（例如专精适配的 UMU_USE_STEAM / OPWR 等；HYP 自动解析模块默认为空）。
+    for (k, v) in target.extra_env {
+        if !k.trim().is_empty() {
+            env.insert(k, v);
+        }
     }
 
     let gpu_mode = gs.gpu_override.unwrap_or(req.config.gpu_mode);
@@ -181,10 +183,15 @@ pub fn build_launch_spec(req: &LaunchRequest<'_>, hooks: &[&dyn LaunchHook]) -> 
         }
     }
 
+    let cwd = match target.cwd_rel_path {
+        Some(rel) => req.game_dir.join(rel),
+        None => req.game_dir.to_path_buf(),
+    };
+
     let mut spec = LaunchSpec {
         program,
         args,
-        cwd: req.game_dir.to_path_buf(),
+        cwd,
         env,
         log_file: req.log_file.clone(),
         using_gamemode,
@@ -192,7 +199,7 @@ pub fn build_launch_spec(req: &LaunchRequest<'_>, hooks: &[&dyn LaunchHook]) -> 
     };
 
     for hook in hooks {
-        hook.modify_launch(req.game_id, &mut spec);
+        hook.modify_launch(&game_id, &mut spec);
     }
 
     Ok(spec)
@@ -206,8 +213,9 @@ pub fn build_winecfg_spec(req: &WinecfgRequest<'_>) -> Result<LaunchSpec> {
         .or_else(|| which::which("umu-run").ok())
         .ok_or(CoreError::UmuNotFound)?;
 
-    let meta = req.game_id.meta();
-    let gs = req.config.game_settings(req.game_id.kind);
+    let desc = req.module.descriptor();
+    let gs = req.config.game_settings_for_desc(&desc);
+    let target = req.module.launch_target(req.region, &gs);
 
     let mut env = BTreeMap::new();
     env.insert(
@@ -218,7 +226,7 @@ pub fn build_winecfg_spec(req: &WinecfgRequest<'_>) -> Result<LaunchSpec> {
         "WINEPREFIX".into(),
         req.prefix_dir.to_string_lossy().into_owned(),
     );
-    env.insert("GAMEID".into(), meta.umu_game_id.into());
+    env.insert("GAMEID".into(), target.umu_game_id);
     env.insert("STORE".into(), "none".into());
 
     // 保留用户单游戏环境变量（如 PROTON_ENABLE_WAYLAND、PROTON_USE_WOW64、LANG 等）。

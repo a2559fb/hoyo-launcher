@@ -711,15 +711,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoyo-games"
+version = "0.1.0"
+dependencies = [
+ "hoyo-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "hoyo-tests"
 version = "0.1.0"
 dependencies = [
  "hex",
  "hoyo-core",
+ "hoyo-games",
  "md-5",
  "prost",
+ "serde_json",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
  "zstd",
 ]
 
@@ -730,6 +745,7 @@ dependencies = [
  "async-channel",
  "gtk4",
  "hoyo-core",
+ "hoyo-games",
  "image",
  "libadwaita",
  "tokio",

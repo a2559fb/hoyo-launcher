@@ -1,0 +1,44 @@
+# 通用双区服 + 远程 JSON 清单配置模板
+#
+# 使用方式：复制并重命名为 ~/.config/hoyo-launcher/games.d/<key>.toml，
+# 将 manifest_url 替换为返回如下 JSON 结构的地址：
+# {
+#   "version": "1.2.3",
+#   "background_url": "https://example.com/bg.webp",
+#   "archives": [
+#     {
+#       "url": "https://example.com/game.zip.001?auth_key=...",
+#       "md5": "0123456789abcdef0123456789abcdef",
+#       "size": 1073741824
+#     }
+#   ]
+# }
+#
+# 区服键仅支持：cn / global / default。
+# 自定义 TOML 双区服默认采用独立目录，不支持差分一键切换。
+
+key = "my_multiregion_game"
+display_name = "双服远程清单示例游戏"
+english_name = "Multi-Region Remote Game"
+publisher = ""
+dir_name = "MyMultiRegionGame"
+icon_name = "applications-games-symbolic"
+umu_game_id = "0"
+default_args = ""
+
+# 可选：全局回退背景图
+# background = "https://example.com/default-bg.webp"
+
+[regions.cn]
+exe_name = "GameCN.exe"
+manifest_url = "https://example.com/manifest-cn.json"
+extra_args = ""
+
+[regions.global]
+exe_name = "GameGlobal.exe"
+manifest_url = "https://example.com/manifest-global.json"
+extra_args = ""
+
+# 可选：按区服注入环境变量
+# [regions.global.extra_env]
+# LANG = "en_US.UTF-8"

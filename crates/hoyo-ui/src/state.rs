@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hoyo_core::api::RegionSnapshot;
 use hoyo_core::downloader::DownloadControl;
 use hoyo_core::downloader::sophon_engine::PredownloadMeta;
 use hoyo_core::downloader::{TaskPhase, TransferProgress};
 use hoyo_core::{
-    AppConfig, GameId, GameKind, GpuInfo, LauncherPaths, LocalInstall, ProtonInstall,
-    ProtonResolution, Region,
+    AppConfig, GameDescriptor, GameId, GameKey, GameModule, GameRegistry, GpuInfo,
+    HypDiscoveredGame, LauncherPaths, LocalInstall, ProtonInstall, ProtonResolution, Region,
+    RemoteGameStatus, StorageMode,
 };
 
 #[derive(Debug, Clone)]
@@ -29,17 +29,23 @@ pub struct DecodedImage {
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
-    SnapshotLoaded {
-        region: Region,
-        snapshot: RegionSnapshot,
+    HypCatalogDiscovered(Vec<HypDiscoveredGame>),
+    HypDiscoveryFailed(String),
+    RemoteStatusLoaded {
+        game_id: GameId,
+        status: RemoteGameStatus,
     },
-    SnapshotFailed {
-        region: Region,
+    RemoteStatusFailed {
+        game_id: GameId,
         error: String,
     },
-    ImageReady {
-        kind: GameKind,
+    ImageDecoded {
+        key: GameKey,
         image: DecodedImage,
+    },
+    RawImageBytesReady {
+        key: GameKey,
+        bytes: Vec<u8>,
     },
     TaskProgress {
         game_id: GameId,
@@ -90,40 +96,55 @@ pub enum UiEvent {
 pub struct AppState {
     pub paths: LauncherPaths,
     pub config: AppConfig,
-    pub selected_game: GameKind,
+    pub registry: GameRegistry,
+    pub selected_game: Option<GameKey>,
     pub gpus: Vec<GpuInfo>,
     pub umu_path: Option<PathBuf>,
     pub gamemode_path: Option<PathBuf>,
     pub protons: Vec<ProtonInstall>,
-    pub snapshots: BTreeMap<Region, RegionSnapshot>,
-    pub cached_backgrounds: BTreeMap<GameKind, gtk4::gdk::Texture>,
+    pub remote_statuses: BTreeMap<GameId, RemoteGameStatus>,
+    pub cached_backgrounds: BTreeMap<GameKey, gtk4::gdk::Texture>,
+    pub loading_backgrounds: BTreeSet<GameKey>,
     pub active_task: Option<ActiveTask>,
     pub proton_downloading: bool,
+    pub hyp_discovering: bool,
+    pub custom_warnings: Vec<String>,
     pub running_games: BTreeSet<GameId>,
     pub running_winecfg_prefixes: BTreeSet<PathBuf>,
     pub task_handles: BTreeMap<GameId, Arc<DownloadControl>>,
 }
 
 impl AppState {
-    pub fn new(paths: LauncherPaths, config: AppConfig) -> Self {
+    pub fn new(
+        paths: LauncherPaths,
+        config: AppConfig,
+        registry: GameRegistry,
+        custom_warnings: Vec<String>,
+    ) -> Self {
         let gpus = hoyo_core::detect_gpus();
         let umu_path = hoyo_core::detect_umu_run();
         let gamemode_path = hoyo_core::detect_gamemoderun();
         let (sys_roots, managed_root) = hoyo_core::default_proton_search_roots(&paths.runners_dir);
         let protons = hoyo_core::scan_protons(&sys_roots, &managed_root);
+        let visible = registry.resolve_visible_games(config.visible_games.as_deref());
+        let selected_game = visible.first().cloned();
 
         Self {
             paths,
             config,
-            selected_game: GameKind::Genshin,
+            registry,
+            selected_game,
             gpus,
             umu_path,
             gamemode_path,
             protons,
-            snapshots: BTreeMap::new(),
+            remote_statuses: BTreeMap::new(),
             cached_backgrounds: BTreeMap::new(),
+            loading_backgrounds: BTreeSet::new(),
             active_task: None,
             proton_downloading: false,
+            hyp_discovering: false,
+            custom_warnings,
             running_games: BTreeSet::new(),
             running_winecfg_prefixes: BTreeSet::new(),
             task_handles: BTreeMap::new(),
@@ -139,73 +160,92 @@ impl AppState {
         self.protons = hoyo_core::scan_protons(&sys_roots, &managed_root);
     }
 
-    pub fn current_region(&self, kind: GameKind) -> Region {
-        self.config.game_settings(kind).active_region
+    pub fn visible_game_keys(&self) -> Vec<GameKey> {
+        self.registry
+            .resolve_visible_games(self.config.visible_games.as_deref())
     }
 
-    pub fn current_game_id(&self) -> GameId {
-        GameId::new(self.selected_game, self.current_region(self.selected_game))
+    pub fn ensure_valid_selection(&mut self) {
+        let visible = self.visible_game_keys();
+        if let Some(ref cur) = self.selected_game
+            && visible.contains(cur)
+        {
+            return;
+        }
+        self.selected_game = visible.first().cloned();
+    }
+
+    pub fn module(&self, key: &GameKey) -> Option<Arc<dyn GameModule>> {
+        self.registry.get(key)
+    }
+
+    pub fn selected_module(&self) -> Option<Arc<dyn GameModule>> {
+        let key = self.selected_game.as_ref()?;
+        self.registry.get(key)
+    }
+
+    pub fn game_display_name(&self, key: &GameKey) -> String {
+        self.registry
+            .get(key)
+            .map(|m| m.descriptor().display_name)
+            .unwrap_or_else(|| key.to_string())
+    }
+
+    pub fn current_region_for(&self, desc: &GameDescriptor) -> Region {
+        self.config.game_settings_for_desc(desc).active_region
+    }
+
+    pub fn current_game_id(&self) -> Option<GameId> {
+        let module = self.selected_module()?;
+        let desc = module.descriptor();
+        Some(GameId::new(desc.key.clone(), self.current_region_for(&desc)))
     }
 
     pub fn resolve_proton_for(
         &self,
-        kind: GameKind,
+        key: &GameKey,
     ) -> Result<ProtonResolution, hoyo_core::CoreError> {
         let (sys_roots, managed_root) =
             hoyo_core::default_proton_search_roots(&self.paths.runners_dir);
         hoyo_core::resolve_proton(
-            self.config.effective_proton_override(kind),
+            self.config.effective_proton_override(key),
             &sys_roots,
             &managed_root,
         )
     }
 
-    pub fn local_install(&self, id: GameId) -> Option<LocalInstall> {
-        let dir = self.config.resolve_game_dir(id);
-        LocalInstall::detect(&dir, id)
+    pub fn local_install(&self, module: &Arc<dyn GameModule>, region: Region) -> Option<LocalInstall> {
+        let desc = module.descriptor();
+        let dir = self.config.resolve_game_dir(&desc, region);
+        module.detect_local(&dir, region)
     }
 
     /// 合并储存模式下当前磁盘实际激活的区服（优先读取 `.region_cache` 标记）。
-    pub fn merged_disk_region(&self, kind: GameKind) -> Option<Region> {
-        if !kind.supports_region_switch()
-            || self.config.effective_storage_mode(kind) != hoyo_core::StorageMode::Merged
+    pub fn merged_disk_region(&self, module: &Arc<dyn GameModule>) -> Option<Region> {
+        let desc = module.descriptor();
+        if !desc.capabilities.supports_region_switch
+            || self.config.effective_storage_mode(&desc) != StorageMode::Merged
         {
             return None;
         }
-        if let Some(region) = hoyo_core::read_merged_active_region(&self.config.games_dir, kind) {
+        if let Some(region) =
+            hoyo_core::read_merged_active_region(&self.config.games_dir, &desc.dir_name)
+        {
             return Some(region);
         }
         let dir = self
             .config
-            .resolve_game_dir(GameId::new(kind, self.current_region(kind)));
-        LocalInstall::probe_any(&dir)
-            .filter(|(id, _)| id.kind == kind)
-            .map(|(id, _)| id.region)
+            .resolve_game_dir(&desc, self.current_region_for(&desc));
+        module.probe_directory(&dir).map(|(r, _)| r)
     }
 
-    pub fn predownload_meta(&self, id: GameId) -> Option<PredownloadMeta> {
-        let dir = self.config.resolve_game_dir(id);
+    pub fn predownload_meta(&self, desc: &GameDescriptor, region: Region) -> Option<PredownloadMeta> {
+        let dir = self.config.resolve_game_dir(desc, region);
         hoyo_core::downloader::sophon_engine::read_predownload_meta(&dir)
     }
 
-    pub fn remote_main_tag(&self, id: GameId) -> Option<&str> {
-        self.snapshots
-            .get(&id.region)?
-            .branches
-            .get(&id.kind)?
-            .main
-            .as_ref()
-            .map(|b| b.tag.as_str())
-    }
-
-    pub fn remote_pre_tag(&self, id: GameId) -> Option<&str> {
-        self.snapshots
-            .get(&id.region)?
-            .branches
-            .get(&id.kind)?
-            .pre_download
-            .as_ref()
-            .map(|b| b.tag.as_str())
+    pub fn remote_status(&self, id: &GameId) -> Option<&RemoteGameStatus> {
+        self.remote_statuses.get(id)
     }
 
     pub fn save_config(&self) {
@@ -224,7 +264,7 @@ impl AppState {
         {
             return Some(format!(
                 "正在为{}执行{}",
-                task.game_id.kind.display_name(),
+                self.game_display_name(&task.game_id.key),
                 task.label
             ));
         }

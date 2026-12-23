@@ -4,9 +4,12 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct LauncherPaths {
     pub config_file: PathBuf,
+    pub games_config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub runners_dir: PathBuf,
+    pub plugins_dir: PathBuf,
     pub state_dir: PathBuf,
+    pub hyp_catalog_cache_file: PathBuf,
     pub cache_dir: PathBuf,
     pub image_cache_dir: PathBuf,
     pub logs_dir: PathBuf,
@@ -24,14 +27,19 @@ impl LauncherPaths {
         let state_base = dirs::state_dir().unwrap_or_else(|| data_base.clone());
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
 
+        let config_dir = config_base.join(Self::APP_DIR);
         let data_dir = data_base.join(Self::APP_DIR);
+        let state_dir = data_dir.join("state");
         let cache_dir = cache_base.join(Self::APP_DIR);
         let games_root = home.join("Games").join("HoYoLauncher");
 
         Self {
-            config_file: config_base.join(Self::APP_DIR).join("config.toml"),
+            config_file: config_dir.join("config.toml"),
+            games_config_dir: config_dir.join("games.d"),
             runners_dir: data_dir.join("runners"),
-            state_dir: data_dir.join("state"),
+            plugins_dir: data_dir.join("plugins"),
+            hyp_catalog_cache_file: state_dir.join("hyp_catalog_cache.json"),
+            state_dir,
             image_cache_dir: cache_dir.join("images"),
             logs_dir: state_base.join(Self::APP_DIR).join("logs"),
             default_games_dir: games_root.join("games"),
@@ -44,12 +52,17 @@ impl LauncherPaths {
     /// 供测试或便携模式使用的隔离路径。
     pub fn from_root(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
+        let config_dir = root.join("config");
         let data_dir = root.join("data");
+        let state_dir = data_dir.join("state");
         let cache_dir = root.join("cache");
         Self {
-            config_file: root.join("config").join("config.toml"),
+            config_file: config_dir.join("config.toml"),
+            games_config_dir: config_dir.join("games.d"),
             runners_dir: data_dir.join("runners"),
-            state_dir: data_dir.join("state"),
+            plugins_dir: data_dir.join("plugins"),
+            hyp_catalog_cache_file: state_dir.join("hyp_catalog_cache.json"),
+            state_dir,
             image_cache_dir: cache_dir.join("images"),
             logs_dir: root.join("state").join("logs"),
             default_games_dir: root.join("games"),
@@ -63,7 +76,9 @@ impl LauncherPaths {
         if let Some(parent) = self.config_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        std::fs::create_dir_all(&self.games_config_dir)?;
         std::fs::create_dir_all(&self.runners_dir)?;
+        std::fs::create_dir_all(&self.plugins_dir)?;
         std::fs::create_dir_all(&self.state_dir)?;
         std::fs::create_dir_all(&self.image_cache_dir)?;
         std::fs::create_dir_all(&self.logs_dir)?;

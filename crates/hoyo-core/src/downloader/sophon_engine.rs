@@ -19,7 +19,7 @@ use crate::downloader::{
     sanitize_rel_path,
 };
 use crate::error::{CoreError, Result};
-use crate::game::{GameConfigIni, GameId};
+use crate::game::{GameConfigIni, HypGameTarget};
 
 const MAX_CHUNK_RETRIES: usize = 3;
 
@@ -72,7 +72,7 @@ pub fn read_predownload_meta(game_dir: &Path) -> Option<PredownloadMeta> {
 #[allow(clippy::too_many_arguments)]
 pub async fn install_or_update<F>(
     client: &reqwest::Client,
-    id: GameId,
+    target: &HypGameTarget,
     game_dir: &Path,
     state_dir: &Path,
     voice_langs: &[String],
@@ -94,19 +94,21 @@ where
     });
 
     let hyp = HypClient::new(client.clone());
-    let branch = hyp.fetch_branch_for(id).await?;
+    let branch = hyp
+        .fetch_branch_by_id(target.region, &target.hyp_game_id, &target.biz)
+        .await?;
     let main = branch
         .main
-        .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 缺少 main 分支", id.biz())))?;
+        .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 缺少 main 分支", target.biz)))?;
 
-    let sources = fetch_sources_for_branch(client, id, &main, voice_langs, control).await?;
+    let sources = fetch_sources_for_branch(client, target.region, &main, voice_langs, control).await?;
     let tag = main.tag.clone();
 
     sync_assets_streaming(
         client,
         game_dir,
         state_dir,
-        id.biz(),
+        &target.biz,
         &tag,
         &sources,
         None,
@@ -116,8 +118,8 @@ where
     )
     .await?;
 
-    GameConfigIni::update_for_game(game_dir, id.meta(), &tag)?;
-    DownloadResumeState::clear(state_dir, id.biz());
+    GameConfigIni::update_for_hyp_target(game_dir, target, &tag)?;
+    DownloadResumeState::clear(state_dir, &target.biz);
 
     on_progress(TransferProgress {
         phase: TaskPhase::Completed,
@@ -135,7 +137,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_and_repair<F>(
     client: &reqwest::Client,
-    id: GameId,
+    target: &HypGameTarget,
     game_dir: &Path,
     state_dir: &Path,
     voice_langs: &[String],
@@ -147,10 +149,10 @@ where
     F: FnMut(TransferProgress) + Send,
 {
     // 校验修复与同步流程复用相同 MD5 校验机制，确保只重下损坏或缺失块。
-    DownloadResumeState::clear(state_dir, id.biz());
+    DownloadResumeState::clear(state_dir, &target.biz);
     install_or_update(
         client,
-        id,
+        target,
         game_dir,
         state_dir,
         voice_langs,
@@ -164,7 +166,7 @@ where
 /// 预下载下一版本差异 chunk 到 `<game_dir>/.predownload/<tag>/`，不改动当前可玩文件。
 pub async fn predownload<F>(
     client: &reqwest::Client,
-    id: GameId,
+    target: &HypGameTarget,
     game_dir: &Path,
     voice_langs: &[String],
     concurrency: usize,
@@ -185,10 +187,12 @@ where
     });
 
     let hyp = HypClient::new(client.clone());
-    let branch = hyp.fetch_branch_for(id).await?;
+    let branch = hyp
+        .fetch_branch_by_id(target.region, &target.hyp_game_id, &target.biz)
+        .await?;
     let pre = branch
         .pre_download
-        .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 当前无预下载", id.biz())))?;
+        .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 当前无预下载", target.biz)))?;
 
     let local_version = GameConfigIni::read(game_dir)
         .ok()
@@ -209,8 +213,8 @@ where
             speed_bps: 0.0,
         });
         let (pre_sources, base_sources) = tokio::try_join!(
-            fetch_sources_for_branch(client, id, &pre, voice_langs, control),
-            fetch_sources_for_branch(client, id, &main_br, voice_langs, control),
+            fetch_sources_for_branch(client, target.region, &pre, voice_langs, control),
+            fetch_sources_for_branch(client, target.region, &main_br, voice_langs, control),
         )?;
         (pre_sources, Some(base_sources))
     } else {
@@ -223,7 +227,8 @@ where
             total_items: 0,
             speed_bps: 0.0,
         });
-        let pre_sources = fetch_sources_for_branch(client, id, &pre, voice_langs, control).await?;
+        let pre_sources =
+            fetch_sources_for_branch(client, target.region, &pre, voice_langs, control).await?;
         (pre_sources, None)
     };
 
@@ -527,7 +532,7 @@ struct StoredSource {
 /// 将已预下载到 `.predownload/<tag>/` 的差异块流式解压并应用到游戏目录。
 pub async fn apply_predownload<F>(
     client: &reqwest::Client,
-    id: GameId,
+    target: &HypGameTarget,
     game_dir: &Path,
     state_dir: &Path,
     concurrency: usize,
@@ -562,7 +567,7 @@ where
         client,
         game_dir,
         state_dir,
-        id.biz(),
+        &target.biz,
         &meta.tag,
         &sources,
         Some(&chunks_dir),
@@ -572,8 +577,8 @@ where
     )
     .await?;
 
-    GameConfigIni::update_for_game(game_dir, id.meta(), &meta.tag)?;
-    DownloadResumeState::clear(state_dir, id.biz());
+    GameConfigIni::update_for_hyp_target(game_dir, target, &meta.tag)?;
+    DownloadResumeState::clear(state_dir, &target.biz);
     let _ = std::fs::remove_dir_all(&stage_dir);
 
     on_progress(TransferProgress {
@@ -590,13 +595,13 @@ where
 
 async fn fetch_sources_for_branch(
     client: &reqwest::Client,
-    id: GameId,
+    region: crate::game::Region,
     branch: &BranchDetail,
     voice_langs: &[String],
     control: &Arc<DownloadControl>,
 ) -> Result<Vec<AssetSource>> {
     control.wait_if_paused_or_cancelled().await?;
-    let build = fetch_build(client, id.region, branch).await?;
+    let build = fetch_build(client, region, branch).await?;
     let selected: Vec<_> = filter_manifests_by_voice(&build.manifests, voice_langs)
         .into_iter()
         .cloned()

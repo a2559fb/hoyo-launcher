@@ -9,12 +9,15 @@ autotests = false
 
 [dev-dependencies]
 hoyo-core.workspace = true
+hoyo-games.workspace = true
 tokio = { workspace = true, features = ["net"] }
 tempfile.workspace = true
 prost.workspace = true
 zstd.workspace = true
 md-5.workspace = true
 hex.workspace = true
+serde_json.workspace = true
+toml.workspace = true
 
 [[test]]
 name = "config_and_game"
@@ -31,3 +34,7 @@ path = "runner_command.rs"
 [[test]]
 name = "sophon_and_switch"
 path = "sophon_and_switch.rs"
+
+[[test]]
+name = "modules_and_custom"
+path = "modules_and_custom.rs"

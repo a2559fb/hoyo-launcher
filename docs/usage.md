@@ -3,32 +3,45 @@
 ## 目录结构（默认）
 
 - 配置文件：`~/.config/hoyo-launcher/config.toml`
+- 自定义游戏配置目录：`~/.config/hoyo-launcher/games.d/*.toml`
+- 外部插件目录：`~/.local/share/hoyo-launcher/plugins/*`
 - 游戏下载目录：`~/Games/HoYoLauncher/games`
-  - 独立模式：`GenshinImpact-CN` / `GenshinImpact-Global`、`StarRail-CN` / `StarRail-Global`、`ZenlessZoneZero-CN` / `ZenlessZoneZero-Global`、`HonkaiImpact3rd-CN` / `HonkaiImpact3rd-Global`
+  - 独立模式：`GenshinImpact-CN` / `GenshinImpact-Global`、`StarRail-CN` / `StarRail-Global`、`ZenlessZoneZero-CN` / `ZenlessZoneZero-Global`、`HonkaiImpact3rd-CN` / `HonkaiImpact3rd-Global`、`ArknightsEndfield-CN` / `ArknightsEndfield-Global`
   - 合并模式：`GenshinImpact`、`StarRail`、`ZenlessZoneZero`（缓存位于同级 `.region_cache/`）
 - Wine Prefix 目录：`~/Games/HoYoLauncher/prefixes`（默认按游戏名隔离，如 `GenshinImpact`、`StarRail`）
 - 受管 dwproton：`~/.local/share/hoyo-launcher/runners`
-- 下载断点状态：`~/.local/share/hoyo-launcher/state`
-- 启动日志：`~/.local/state/hoyo-launcher/logs/<biz>.log`
-- winecfg 日志：`~/.local/state/hoyo-launcher/logs/<game>-winecfg.log`
+- 下载断点状态：`~/.local/share/hoyo-launcher/state`（含 `hyp_catalog_cache.json`）
+- 启动日志：`~/.local/state/hoyo-launcher/logs/<log_name>.log`
+- winecfg 日志：`~/.local/state/hoyo-launcher/logs/<key>-winecfg.log`
 
 所有游戏目录和 Prefix 根目录都可以在「全局设置 → 常规与目录」中修改。
+
+> 本项目遵循 **UI 单一入口规范**：每个功能在界面中只保留唯一入口（详见 [AGENTS.md](../AGENTS.md)）。
+
+## 自定义主页游戏列表与添加新游戏
+
+点击左侧栏底部的「**管理游戏库**」（唯一入口）：
+
+- **切换显示与排序**：默认主页只展示原神、星穹铁道、绝区零与您自己添加的自定义游戏；可以在弹窗中勾选启用崩坏3、星布谷地、崩坏：因缘精灵（官方 HYP 自动解析）、明日方舟：终末地（第三方适配）及自定义/插件游戏，并用 ↑ / ↓ 调整主页顺序。
+- **刷新官方列表**：在「米哈游官方自动解析」分组标题栏点击「刷新官方列表」。
+- **使用内置模板添加自定义游戏**：在「自定义 / 插件」分组点击「新建」，即可从「预设模板」下拉框一键填充 **鸣潮**、**异环**、**白银之城**、通用本地游戏或远程 JSON 清单示例；也可以直接参考或复制 [examples/games.d/](../examples/games.d/) 下的带注释模板到 `~/.config/hoyo-launcher/games.d/` 后点击「重载」。更多进阶配置见 [游戏模块体系与扩展指南](game-modules.md)。
 
 ## 导入已有游戏
 
 不需要重新下载已有游戏：
 
-1. 在右上角 `⋮` 菜单点击「导入已有游戏目录…」，或在单游戏设置中点击「导入/指定…」。
-2. 选中包含游戏可执行文件（如 `YuanShen.exe`、`GenshinImpact.exe`、`StarRail.exe`、`ZenlessZoneZero.exe`、`BH3.exe`）的目录。
-3. 启动器会自动识别游戏类型、区服和 `config.ini` 中的版本号。
+1. 在左侧栏选中对应游戏。
+2. 在主页面「存储与区服 → 安装目录」右侧点击「**导入 / 指定…**」（唯一入口）。
+3. 选中包含游戏可执行文件（如 `YuanShen.exe`、`GenshinImpact.exe`、`StarRail.exe`、`ZenlessZoneZero.exe`、`BH3.exe`）的目录；启动器会自动识别游戏类型、区服和 `config.ini` 中的版本号。
+4. 如需恢复默认目录，点击同一行右侧的「**重置**」（仅在设置了自定义目录时显示）。
 
 ## 使用国服 / 国际服一键切换
 
 仅适用于原神、崩坏：星穹铁道、绝区零：
 
-1. 打开「当前游戏设置 → 存储与区服」。
-2. 将存储模式改为「合并储存（支持一键切换）」。
-3. 点击「切到国际服」或「切到国服」。首次切换会补下少量差异文件；再次来回切换会优先复用 `.region_cache` 中的缓存文件。
+1. 打开右上角「当前游戏设置 → 存储与区服」，将存储模式改为「合并储存（支持一键切换）」。
+2. 回到主页面，点击顶栏中的目标区服（国服 / 国际服）。
+3. 点击 Hero 卡片主按钮「**切换至国服** / **切换至国际服**」（唯一入口）。首次切换会补下少量差异文件；再次来回切换会优先复用 `.region_cache` 中的缓存文件。
 
 如果双端正处于版本维护窗口导致版本号不一致，启动器会提示并暂停切换。
 
@@ -42,11 +55,9 @@
 
 ## 打开 winecfg
 
-如需调整当前游戏的 Wine Prefix 设置（如 DPI 缩放、虚拟桌面、DLL 覆盖等），无需手动拼环境变量，可通过以下任一入口一键打开：
+如需调整当前游戏的 Wine Prefix 设置（如 DPI 缩放、虚拟桌面、DLL 覆盖等），无需手动拼环境变量：
 
-1. 在游戏主页面「运行环境 → Wine Prefix」右侧点击「打开 winecfg」。
-2. 在 Hero 卡片右上角 `⋮` 菜单点击「打开 winecfg」。
-3. 在「当前游戏设置 → 启动参数与兼容覆盖 → Wine 配置 (winecfg)」点击「打开 winecfg」。
+- 在游戏主页面「运行环境 → Wine Prefix」右侧点击「**打开 winecfg**」（唯一入口）。
 
 启动器会统一通过 `umu-run` 与当前游戏解析出的 Proton 在对应的 `WINEPREFIX` 下打开 `winecfg`（未安装游戏本体也可提前初始化 Prefix），运行输出记录在 `<game>-winecfg.log`。
 
@@ -64,6 +75,7 @@
 ## 常见排障
 
 - **提示未检测到 umu-run**：安装系统包 `umu-launcher`（Arch Linux：`sudo pacman -S umu-launcher` 或对应 AUR 包），然后点击右上角刷新按钮。
-- **游戏异常退出**：在右上角 `⋮` 菜单点击「查看启动日志」，可直接查看对应的 `umu-run` / Proton 输出。
+- **游戏异常退出**：在 Hero 卡片右下角 `⋮` 菜单点击「**查看启动日志**」（唯一入口），可直接查看对应的 `umu-run` / Proton 输出。
+- **未检测到本地 Proton**：在「全局设置 → 运行环境」中点击「下载 dwproton」，或直接点击启动游戏自动下载。
 - **多卡笔记本想强制走默认显卡**：在全局设置或单游戏设置中将「显卡策略」改为「跟随系统默认」。
-- **需要排查运行环境**：可在终端运行 `hoyo-launcher --print-env` 和 `hoyo-launcher --check-api`。
+- **需要排查运行环境与游戏模块**：可在终端运行 `hoyo-launcher --print-env`、`hoyo-launcher --list-games` 和 `hoyo-launcher --check-api`。
