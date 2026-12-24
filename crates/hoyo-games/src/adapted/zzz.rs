@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use hoyo_core::downloader::region_switch::{RegionSwitchSpec, SwitchPlan, SwitchSummary};
 use hoyo_core::{
     BoxFuture, GameCapabilities, GameConfigIni, GameDescriptor, GameKey, GameModule,
-    GameOptionSpec, GameSettings, GameTier, HypGameTarget, LaunchTarget, LocalInstall,
-    ProgressCallback, Region, RemoteGameStatus, Result, TaskContext,
+    GameOptionKind, GameOptionSpec, GameSettings, GameTier, HypGameTarget, LaunchTarget,
+    LocalInstall, ProgressCallback, Region, RemoteGameStatus, Result, TaskContext,
 };
 
 use super::hyp_adapted;
@@ -72,9 +72,10 @@ impl GameModule for ZzzModule {
                     key: OPT_DX12.into(),
                     title: "启用 DirectX 12 模式".into(),
                     subtitle: "以 -use-d3d12 参数启动绝区零（通过 VKD3D-Proton 转译，适合支持 DX12 特性的独显）".into(),
-                    default_value: false,
+                    kind: GameOptionKind::Bool { default: false },
                     show_in_main_view: true,
                     main_view_group: Some("图形渲染".into()),
+                    depends_on: None,
                 },
                 hyp_adapted::use_umu_steam_option(),
             ],

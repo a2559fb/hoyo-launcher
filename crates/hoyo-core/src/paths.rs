@@ -7,6 +7,7 @@ pub struct LauncherPaths {
     pub games_config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub runners_dir: PathBuf,
+    pub tools_dir: PathBuf,
     pub plugins_dir: PathBuf,
     pub state_dir: PathBuf,
     pub hyp_catalog_cache_file: PathBuf,
@@ -37,6 +38,7 @@ impl LauncherPaths {
             config_file: config_dir.join("config.toml"),
             games_config_dir: config_dir.join("games.d"),
             runners_dir: data_dir.join("runners"),
+            tools_dir: data_dir.join("tools"),
             plugins_dir: data_dir.join("plugins"),
             hyp_catalog_cache_file: state_dir.join("hyp_catalog_cache.json"),
             state_dir,
@@ -60,6 +62,7 @@ impl LauncherPaths {
             config_file: config_dir.join("config.toml"),
             games_config_dir: config_dir.join("games.d"),
             runners_dir: data_dir.join("runners"),
+            tools_dir: data_dir.join("tools"),
             plugins_dir: data_dir.join("plugins"),
             hyp_catalog_cache_file: state_dir.join("hyp_catalog_cache.json"),
             state_dir,
@@ -78,6 +81,7 @@ impl LauncherPaths {
         }
         std::fs::create_dir_all(&self.games_config_dir)?;
         std::fs::create_dir_all(&self.runners_dir)?;
+        std::fs::create_dir_all(&self.tools_dir)?;
         std::fs::create_dir_all(&self.plugins_dir)?;
         std::fs::create_dir_all(&self.state_dir)?;
         std::fs::create_dir_all(&self.image_cache_dir)?;

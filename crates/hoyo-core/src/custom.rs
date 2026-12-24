@@ -16,7 +16,8 @@ use crate::error::{CoreError, Result};
 use crate::game::{GameConfigIni, LocalInstall, LocalInstallMeta, Region};
 use crate::module::{
     BackgroundSource, BoxFuture, GameCapabilities, GameDescriptor, GameKey, GameModule,
-    GameOptionSpec, GameTier, LaunchTarget, ProgressCallback, RemoteGameStatus, TaskContext,
+    GameOptionKind, GameOptionSpec, GameTier, LaunchTarget, ProgressCallback, RemoteGameStatus,
+    TaskContext,
 };
 use crate::runner::split_args;
 
@@ -240,9 +241,10 @@ impl GameModule for CustomGameModule {
                 key: o.key.clone(),
                 title: o.title.clone(),
                 subtitle: o.subtitle.clone(),
-                default_value: o.default,
+                kind: GameOptionKind::Bool { default: o.default },
                 show_in_main_view: o.show_in_main_view,
                 main_view_group: o.main_view_group.clone(),
+                depends_on: None,
             })
             .collect();
 
@@ -910,9 +912,10 @@ impl GameModule for ExternalPluginModule {
                 key: o.key.clone(),
                 title: o.title.clone(),
                 subtitle: o.subtitle.clone(),
-                default_value: o.default,
+                kind: GameOptionKind::Bool { default: o.default },
                 show_in_main_view: o.show_in_main_view,
                 main_view_group: o.main_view_group.clone(),
+                depends_on: None,
             })
             .collect();
 

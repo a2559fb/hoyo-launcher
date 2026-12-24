@@ -237,3 +237,66 @@ fn launch_window_behavior_covers_all_flag_combinations() {
         LaunchWindowBehavior::CloseOnly
     );
 }
+
+#[test]
+fn int_and_string_options_roundtrip_and_trim_empty() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let mut cfg = AppConfig::default_with_paths(&paths);
+
+    let gs = cfg.game_settings_mut(&GameKey::new("genshin"));
+    gs.set_bool_option("fps_unlock", true);
+    gs.set_int_option("fps_unlock_target", 144);
+    gs.set_string_option("fps_unlock_custom_path", Some("  /opt/tools/fpsunlock.exe  ".into()));
+    assert_eq!(gs.string_option("fps_unlock_custom_path"), Some("/opt/tools/fpsunlock.exe"));
+
+    cfg.save(&paths).unwrap();
+    let loaded = AppConfig::load(&paths).unwrap();
+    let loaded_gs = loaded.game_settings(&GameKey::new("genshin"));
+    assert!(loaded_gs.bool_option("fps_unlock", false));
+    assert_eq!(loaded_gs.int_option("fps_unlock_target", 120), 144);
+    assert_eq!(
+        loaded_gs.string_option("fps_unlock_custom_path"),
+        Some("/opt/tools/fpsunlock.exe")
+    );
+
+    let mut cfg2 = loaded;
+    cfg2.game_settings_mut(&GameKey::new("genshin"))
+        .set_string_option("fps_unlock_custom_path", Some("   ".into()));
+    assert_eq!(
+        cfg2.game_settings(&GameKey::new("genshin"))
+            .string_option("fps_unlock_custom_path"),
+        None
+    );
+    cfg2.save(&paths).unwrap();
+    let reloaded = AppConfig::load(&paths).unwrap();
+    assert!(
+        reloaded
+            .game_settings(&GameKey::new("genshin"))
+            .string_options
+            .is_empty()
+    );
+}
+
+#[test]
+fn legacy_config_without_int_or_string_options_loads_empty() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    std::fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &paths.config_file,
+        r#"
+[games.genshin]
+active_region = "cn"
+options = { use_umu_steam = true }
+"#,
+    )
+    .unwrap();
+
+    let loaded = AppConfig::load(&paths).unwrap();
+    let gs = loaded.game_settings(&GameKey::new("genshin"));
+    assert!(gs.int_options.is_empty());
+    assert!(gs.string_options.is_empty());
+    assert_eq!(gs.int_option("fps_unlock_target", 120), 120);
+    assert_eq!(gs.string_option("fps_unlock_custom_path"), None);
+}

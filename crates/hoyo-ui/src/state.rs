@@ -6,9 +6,9 @@ use hoyo_core::downloader::DownloadControl;
 use hoyo_core::downloader::sophon_engine::PredownloadMeta;
 use hoyo_core::downloader::{TaskPhase, TransferProgress};
 use hoyo_core::{
-    AppConfig, GameDescriptor, GameId, GameKey, GameModule, GameRegistry, GpuInfo,
-    HypDiscoveredGame, LauncherPaths, LocalInstall, ProtonInstall, ProtonResolution, Region,
-    RemoteGameStatus, StorageMode,
+    AppConfig, CompanionToolStatus, GameDescriptor, GameId, GameKey, GameModule, GameRegistry,
+    GpuInfo, HypDiscoveredGame, LauncherPaths, LocalInstall, ProtonInstall, ProtonResolution,
+    Region, RemoteGameStatus, StorageMode,
 };
 
 #[derive(Debug, Clone)]
@@ -72,6 +72,17 @@ pub enum UiEvent {
         game_id: GameId,
         pid: Option<u32>,
     },
+    LaunchNotice(String),
+    CompanionToolUpdated {
+        game_key: GameKey,
+        tool_id: String,
+        status: CompanionToolStatus,
+    },
+    CompanionToolUpdateFailed {
+        game_key: GameKey,
+        tool_id: String,
+        error: String,
+    },
     GameExited {
         game_id: GameId,
         code: Option<i32>,
@@ -110,6 +121,8 @@ pub struct AppState {
     pub hyp_discovering: bool,
     pub custom_warnings: Vec<String>,
     pub running_games: BTreeSet<GameId>,
+    pub launching_games: BTreeSet<GameId>,
+    pub updating_tools: BTreeSet<(GameKey, String)>,
     pub running_winecfg_prefixes: BTreeSet<PathBuf>,
     pub task_handles: BTreeMap<GameId, Arc<DownloadControl>>,
 }
@@ -146,6 +159,8 @@ impl AppState {
             hyp_discovering: false,
             custom_warnings,
             running_games: BTreeSet::new(),
+            launching_games: BTreeSet::new(),
+            updating_tools: BTreeSet::new(),
             running_winecfg_prefixes: BTreeSet::new(),
             task_handles: BTreeMap::new(),
         }

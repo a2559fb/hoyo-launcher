@@ -23,7 +23,7 @@ tests/             独立集成测试包（不往 src/ 内散落 #[cfg(test)]）
 - 启动器强制通过 `umu-run` 调用 Proton，不会退回原生 `wine`。
 - Proton 自动解析顺序：手动指定 → 系统 `dwproton` → 系统其他 Proton（`cachyos` > `GE-Proton` > `Experimental` > 其他） → 受管 `dwproton` → 从 `dawn-winery/dwproton-mirror` 下载最新 x86_64 压缩包并原子解压。
 - 各个 `GameModule` 通过 `launch_target()` 声明自身所需的 `exe_rel_path`、`umu_game_id` 与默认参数/环境变量；`runner.rs` 不再包含任何特定游戏判断。
-- `runner.rs` 预留了 `LaunchHook` trait 作为扩展点，方便后续接入 MangoHud 帧率显示、原神解锁帧率等可选功能。
+- `runner.rs` 预留了 `LaunchHook` trait 作为通用扩展点；目前已接入原神 `FpsUnlockerHook`（通过 `PROTON_REMOTE_DEBUG_CMD` 在同一 `umu-run` 容器与 `WINEPREFIX` 中拉起 `mkrsym1/fpsunlock`），后续也可方便接入 MangoHud 等可选功能。
 
 ## 评估一：Wine Prefix 能否合并？
 

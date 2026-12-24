@@ -11,6 +11,8 @@ use crate::config::GameSettings;
 use crate::downloader::{DownloadControl, TransferProgress};
 use crate::error::{CoreError, Result};
 use crate::game::{GameId, LocalInstall, Region};
+use crate::paths::LauncherPaths;
+use crate::runner::LaunchHook;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type ProgressCallback<'a> = Box<dyn FnMut(TransferProgress) + Send + 'a>;
@@ -128,14 +130,69 @@ pub struct GameCapabilities {
     pub voice_languages: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GameOptionKind {
+    Bool {
+        default: bool,
+    },
+    Int {
+        default: i64,
+        min: i64,
+        max: i64,
+        step: i64,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameOptionSpec {
     pub key: String,
     pub title: String,
     pub subtitle: String,
-    pub default_value: bool,
+    pub kind: GameOptionKind,
     pub show_in_main_view: bool,
     pub main_view_group: Option<String>,
+    /// 可选：依赖某个布尔选项键名；当依赖开关为 `false` 时，UI 自动将本控件置灰。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<String>,
+}
+
+impl GameOptionSpec {
+    pub fn default_bool(&self) -> Option<bool> {
+        match self.kind {
+            GameOptionKind::Bool { default } => Some(default),
+            GameOptionKind::Int { .. } => None,
+        }
+    }
+
+    pub fn default_int(&self) -> Option<i64> {
+        match self.kind {
+            GameOptionKind::Int { default, .. } => Some(default),
+            GameOptionKind::Bool { .. } => None,
+        }
+    }
+}
+
+/// 游戏模块声明的可选伴随工具（例如外部 FPS 解锁器），由「当前游戏设置」通用渲染。
+#[derive(Debug, Clone)]
+pub struct CompanionToolSpec {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub settings_group: String,
+    /// 可选：若非 None，在「当前游戏设置」中渲染自定义本地路径选择器并写入 `GameSettings.string_options`。
+    pub custom_path_option_key: Option<String>,
+    pub custom_path_title: Option<String>,
+    pub custom_path_subtitle: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanionToolStatus {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub path: Option<PathBuf>,
+    pub is_custom: bool,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,6 +354,52 @@ pub trait GameModule: Send + Sync {
     ) -> BoxFuture<'a, Result<crate::downloader::region_switch::SwitchSummary>> {
         let name = self.descriptor().display_name;
         Box::pin(async move { Err(CoreError::RegionSwitchUnsupported(name)) })
+    }
+
+    fn companion_tools(&self) -> Vec<CompanionToolSpec> {
+        Vec::new()
+    }
+
+    fn companion_tool_status(
+        &self,
+        _tool_id: &str,
+        _paths: &LauncherPaths,
+        _settings: &GameSettings,
+    ) -> Option<CompanionToolStatus> {
+        None
+    }
+
+    fn update_companion_tool<'a>(
+        &'a self,
+        _tool_id: &'a str,
+        _http: &'a reqwest::Client,
+        _paths: &'a LauncherPaths,
+    ) -> BoxFuture<'a, Result<CompanionToolStatus>> {
+        let name = self.descriptor().display_name;
+        Box::pin(async move {
+            Err(CoreError::UnsupportedOperation(format!(
+                "{name} 没有可更新的伴随工具"
+            )))
+        })
+    }
+
+    fn prepare_before_launch<'a>(
+        &'a self,
+        _region: Region,
+        _http: &'a reqwest::Client,
+        _paths: &'a LauncherPaths,
+        _settings: &'a GameSettings,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn launch_hooks(
+        &self,
+        _region: Region,
+        _paths: &LauncherPaths,
+        _settings: &GameSettings,
+    ) -> Result<Vec<Box<dyn LaunchHook>>> {
+        Ok(Vec::new())
     }
 }
 

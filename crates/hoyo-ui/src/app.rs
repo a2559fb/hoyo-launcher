@@ -944,26 +944,82 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
         })
     };
 
+    let start_update_companion_tool: Rc<dyn Fn(GameKey, String)> = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let refresh_all = refresh_all.clone();
+        let show_toast = show_toast.clone();
+        Rc::new(move |key, tool_id| {
+            let (module, paths, client, tx) = {
+                let mut st = state.borrow_mut();
+                let track = (key.clone(), tool_id.clone());
+                if st.updating_tools.contains(&track) {
+                    drop(st);
+                    show_toast("该工具正在更新中，请稍候".into());
+                    return;
+                }
+                let Some(module) = st.module(&key) else {
+                    return;
+                };
+                st.updating_tools.insert(track);
+                (module, st.paths.clone(), ctx.http.clone(), ctx.tx.clone())
+            };
+            refresh_all();
+            show_toast("正在下载 / 更新伴随工具…".into());
+            ctx.rt.spawn(async move {
+                match module.update_companion_tool(&tool_id, &client, &paths).await {
+                    Ok(status) => {
+                        let _ = tx
+                            .send(UiEvent::CompanionToolUpdated {
+                                game_key: key,
+                                tool_id,
+                                status,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(UiEvent::CompanionToolUpdateFailed {
+                                game_key: key,
+                                tool_id,
+                                error: e.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            });
+        })
+    };
+
     let launch_current_game: Rc<dyn Fn()> = {
         let state = state.clone();
         let ctx = ctx.clone();
+        let refresh_all = refresh_all.clone();
         let show_toast = show_toast.clone();
         let start_download_dwproton = start_download_dwproton.clone();
         Rc::new(move || {
             let launch_data = {
-                let st = state.borrow();
+                let mut st = state.borrow_mut();
                 let Some(module) = st.selected_module() else {
                     return;
                 };
                 let desc = module.descriptor();
                 let region = st.current_region_for(&desc);
                 let id = GameId::new(desc.key.clone(), region);
+                if st.running_games.contains(&id) || st.launching_games.contains(&id) {
+                    return;
+                }
                 let game_dir = st.config.resolve_game_dir(&desc, region);
                 let prefix_dir = st.config.resolve_prefix_dir(&desc);
                 let log_file = st
                     .paths
                     .logs_dir
                     .join(format!("{}.log", module.log_name(region)));
+                let Some(umu_path) = st.umu_path.clone().or_else(hoyo_core::detect_umu_run) else {
+                    drop(st);
+                    show_toast(format!("无法启动：{}", CoreError::UmuNotFound));
+                    return;
+                };
                 match st.resolve_proton_for(&desc.key) {
                     Ok(ProtonResolution::NeedsDownload) => {
                         drop(st);
@@ -977,36 +1033,118 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         return;
                     }
                     Ok(ProtonResolution::Found(proton)) => {
-                        let req = LaunchRequest {
-                            module: module.as_ref(),
-                            region,
-                            game_dir: &game_dir,
-                            prefix_dir: &prefix_dir,
-                            proton_path: &proton.path,
-                            config: &st.config,
-                            umu_path: st.umu_path.clone(),
-                            gamemode_path: st.gamemode_path.clone(),
-                            gpus: &st.gpus,
-                            log_file,
-                        };
-                        match hoyo_core::build_launch_spec(&req, &[]) {
-                            Ok(spec) => (id, spec),
-                            Err(e) => {
-                                drop(st);
-                                show_toast(format!("无法启动：{e}"));
-                                return;
-                            }
+                        let gs = st.config.game_settings_for_desc(&desc);
+                        let target = module.launch_target(region, &gs);
+                        let exe_path = game_dir.join(&target.exe_rel_path);
+                        if !exe_path.is_file() {
+                            drop(st);
+                            show_toast(format!(
+                                "无法启动：{}",
+                                CoreError::GameNotInstalled(exe_path)
+                            ));
+                            return;
                         }
+                        st.launching_games.insert(id.clone());
+                        (
+                            id,
+                            module,
+                            region,
+                            game_dir,
+                            prefix_dir,
+                            proton.path,
+                            st.config.clone(),
+                            st.paths.clone(),
+                            gs,
+                            umu_path,
+                            st.gamemode_path.clone(),
+                            st.gpus.clone(),
+                            log_file,
+                        )
                     }
                 }
             };
 
-            let (id, spec) = launch_data;
-            let preview = hoyo_core::format_command_preview(&spec);
-            tracing::info!("启动 {}: {preview}", id.short_id());
+            refresh_all();
+            let (
+                id,
+                module,
+                region,
+                game_dir,
+                prefix_dir,
+                proton_path,
+                config,
+                paths,
+                gs,
+                umu_path,
+                gamemode_path,
+                gpus,
+                log_file,
+            ) = launch_data;
             let tx = ctx.tx.clone();
+            let http = ctx.http.clone();
             let running = ctx.running.clone();
             ctx.rt.spawn(async move {
+                match module
+                    .prepare_before_launch(region, &http, &paths, &gs)
+                    .await
+                {
+                    Ok(Some(note)) => {
+                        let _ = tx.send(UiEvent::LaunchNotice(note)).await;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = tx
+                            .send(UiEvent::GameLaunchFailed {
+                                game_id: id,
+                                error: e.to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                }
+
+                let hooks = match module.launch_hooks(region, &paths, &gs) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = tx
+                            .send(UiEvent::GameLaunchFailed {
+                                game_id: id,
+                                error: e.to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                let hook_refs: Vec<&dyn hoyo_core::LaunchHook> =
+                    hooks.iter().map(|h| h.as_ref()).collect();
+
+                let req = LaunchRequest {
+                    module: module.as_ref(),
+                    region,
+                    game_dir: &game_dir,
+                    prefix_dir: &prefix_dir,
+                    proton_path: &proton_path,
+                    config: &config,
+                    umu_path: Some(umu_path),
+                    gamemode_path,
+                    gpus: &gpus,
+                    log_file,
+                };
+                let spec = match hoyo_core::build_launch_spec(&req, &hook_refs) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx
+                            .send(UiEvent::GameLaunchFailed {
+                                game_id: id,
+                                error: e.to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                };
+                let preview = hoyo_core::format_command_preview(&spec);
+                tracing::info!("启动 {}: {preview}", id.short_id());
+
                 match hoyo_core::spawn_game(id.clone(), &spec) {
                     Ok(child) => {
                         let pid = child.id();
@@ -1304,11 +1442,18 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
         let window = window.clone();
         let state = state.clone();
         let refresh_all = refresh_all.clone();
+        let update_tool = start_update_companion_tool.clone();
         Rc::new(move || {
             let Some(module) = state.borrow().selected_module() else {
                 return;
             };
-            show_game_settings_dialog(&window, state.clone(), module, refresh_all.clone());
+            show_game_settings_dialog(
+                &window,
+                state.clone(),
+                module,
+                refresh_all.clone(),
+                update_tool.clone(),
+            );
         })
     };
 
@@ -1475,6 +1620,18 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                 refresh_all();
             })
         },
+        on_set_int_option: {
+            let state = state.clone();
+            Rc::new(move |opt_key, value| {
+                let mut st = state.borrow_mut();
+                if let Some(ref key) = st.selected_game.clone() {
+                    st.config
+                        .game_settings_mut(key)
+                        .set_int_option(opt_key, value);
+                    st.save_config();
+                }
+            })
+        },
     }));
 
     *ui_ref.borrow_mut() = Some((sidebar.clone(), game_view.clone()));
@@ -1619,6 +1776,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         tracing::info!("{} 已启动 (pid={pid:?})", game_id.short_id());
                         let (behavior, has_active_download, has_winecfg) = {
                             let mut st = state.borrow_mut();
+                            st.launching_games.remove(&game_id);
                             st.running_games.insert(game_id);
                             (
                                 st.config.launch_window_behavior(),
@@ -1672,9 +1830,32 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                             ));
                         }
                     }
+                    UiEvent::LaunchNotice(message) => {
+                        show_toast(message);
+                    }
+                    UiEvent::CompanionToolUpdated {
+                        game_key,
+                        tool_id,
+                        status,
+                    } => {
+                        state.borrow_mut().updating_tools.remove(&(game_key, tool_id));
+                        refresh_all();
+                        let label = status.version.as_deref().unwrap_or("最新版");
+                        show_toast(format!("伴随工具已更新：{label}"));
+                    }
+                    UiEvent::CompanionToolUpdateFailed {
+                        game_key,
+                        tool_id,
+                        error,
+                    } => {
+                        state.borrow_mut().updating_tools.remove(&(game_key, tool_id));
+                        refresh_all();
+                        show_toast(format!("更新伴随工具失败：{error}"));
+                    }
                     UiEvent::GameLaunchFailed { game_id, error } => {
                         let no_running_games = {
                             let mut st = state.borrow_mut();
+                            st.launching_games.remove(&game_id);
                             st.running_games.remove(&game_id);
                             st.running_games.is_empty()
                         };

@@ -249,6 +249,7 @@ fn print_env() {
 
     println!("config: {}", paths.config_file.display());
     println!("games_config_dir: {}", paths.games_config_dir.display());
+    println!("tools_dir: {}", paths.tools_dir.display());
     println!("plugins_dir: {}", paths.plugins_dir.display());
     println!("games_dir: {}", paths.default_games_dir.display());
     println!("prefixes_dir: {}", paths.default_prefixes_dir.display());

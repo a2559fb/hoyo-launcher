@@ -1,12 +1,21 @@
+use hoyo_core::api::build_http_client;
 use hoyo_core::{
-    AppConfig, CoreError, GameKey, GameModule, GpuInfo, GpuVendor, HypAutoGameModule,
-    HypDiscoveredGame, HypDiscoveredRegion, LaunchRequest, LauncherPaths, PrefixMode, Region,
-    WinecfgRequest, build_launch_spec, build_winecfg_spec, spawn_winecfg,
+    AppConfig, CoreError, FPS_UNLOCK_BINARY_NAME, FpsUnlockerHook, GameKey, GameModule,
+    GameOptionKind, GpuInfo, GpuVendor, HypAutoGameModule, HypDiscoveredGame, HypDiscoveredRegion,
+    LaunchRequest, LauncherPaths, PrefixMode, Region, WinecfgRequest, build_launch_spec,
+    build_winecfg_spec, download_latest_fps_unlocker_from, managed_fps_unlocker_dir,
+    read_fps_unlocker_metadata, resolve_fps_unlocker, shlex_quote, spawn_winecfg,
+};
+use hoyo_games::adapted::genshin::{
+    OPT_FPS_UNLOCK, OPT_FPS_UNLOCK_CUSTOM_PATH, OPT_FPS_UNLOCK_INTERVAL_MS, OPT_FPS_UNLOCK_TARGET,
+    TOOL_FPS_UNLOCK,
 };
 use hoyo_games::{EndfieldModule, GenshinModule, StarRailModule, ZzzModule};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 #[test]
 fn runner_builds_umu_gamemode_dx12_and_overrides() {
@@ -342,4 +351,358 @@ async fn spawn_winecfg_creates_prefix_and_captures_log() {
     let log_content = std::fs::read_to_string(&log_file).unwrap();
     let expected = format!("{}|run|0|winecfg\n", prefix_dir.display());
     assert_eq!(log_content, expected);
+}
+
+fn fake_pe_bytes() -> Vec<u8> {
+    let mut bytes = vec![0u8; 128];
+    bytes[0] = b'M';
+    bytes[1] = b'Z';
+    bytes
+}
+
+#[test]
+fn genshin_fps_unlock_options_and_hooks_disabled_by_default() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let cfg = AppConfig::default_with_paths(&paths);
+    let genshin = GenshinModule;
+    let desc = genshin.descriptor();
+
+    let unlock_opt = desc.options.iter().find(|o| o.key == OPT_FPS_UNLOCK).unwrap();
+    assert!(unlock_opt.show_in_main_view);
+    assert_eq!(unlock_opt.main_view_group.as_deref(), Some("帧率解锁"));
+    assert_eq!(unlock_opt.kind, GameOptionKind::Bool { default: false });
+
+    let target_opt = desc
+        .options
+        .iter()
+        .find(|o| o.key == OPT_FPS_UNLOCK_TARGET)
+        .unwrap();
+    assert!(target_opt.show_in_main_view);
+    assert_eq!(target_opt.main_view_group.as_deref(), Some("帧率解锁"));
+    assert_eq!(target_opt.depends_on.as_deref(), Some(OPT_FPS_UNLOCK));
+    assert_eq!(target_opt.default_int(), Some(120));
+
+    let interval_opt = desc
+        .options
+        .iter()
+        .find(|o| o.key == OPT_FPS_UNLOCK_INTERVAL_MS)
+        .unwrap();
+    assert!(!interval_opt.show_in_main_view);
+    assert_eq!(interval_opt.depends_on.as_deref(), Some(OPT_FPS_UNLOCK));
+    assert_eq!(interval_opt.default_int(), Some(5000));
+
+    let tools = genshin.companion_tools();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].id, TOOL_FPS_UNLOCK);
+    assert_eq!(
+        tools[0].custom_path_option_key.as_deref(),
+        Some(OPT_FPS_UNLOCK_CUSTOM_PATH)
+    );
+
+    let gs = cfg.game_settings_for_desc(&desc);
+    let hooks = genshin.launch_hooks(Region::Cn, &paths, &gs).unwrap();
+    assert!(hooks.is_empty());
+
+    let game_dir = dir.path().join("genshin");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::write(game_dir.join("YuanShen.exe"), b"").unwrap();
+    let req = LaunchRequest {
+        module: &genshin,
+        region: Region::Cn,
+        game_dir: &game_dir,
+        prefix_dir: &cfg.resolve_prefix_dir(&desc),
+        proton_path: &PathBuf::from("/opt/dwproton"),
+        config: &cfg,
+        umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
+        gamemode_path: None,
+        gpus: &[],
+        log_file: paths.logs_dir.join("hk4e_cn.log"),
+    };
+    let spec = build_launch_spec(&req, &[]).unwrap();
+    assert!(!spec.env.contains_key("PROTON_REMOTE_DEBUG_CMD"));
+}
+
+#[test]
+fn genshin_fps_unlock_hook_applies_to_cn_and_global_and_respects_overrides() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let managed_dir = managed_fps_unlocker_dir(&paths.tools_dir);
+    std::fs::create_dir_all(&managed_dir).unwrap();
+    let bin_path = managed_dir.join(FPS_UNLOCK_BINARY_NAME);
+    std::fs::write(&bin_path, fake_pe_bytes()).unwrap();
+
+    let mut cfg = AppConfig::default_with_paths(&paths);
+    {
+        let gs = cfg.game_settings_mut(&GameKey::new("genshin"));
+        gs.set_bool_option(OPT_FPS_UNLOCK, true);
+        gs.set_int_option(OPT_FPS_UNLOCK_TARGET, 144);
+        gs.set_int_option(OPT_FPS_UNLOCK_INTERVAL_MS, 3000);
+        gs.extra_env
+            .insert("PRESSURE_VESSEL_FILESYSTEMS_RO".into(), "/custom/ro".into());
+    }
+
+    let genshin = GenshinModule;
+    let desc = genshin.descriptor();
+    let gs = cfg.game_settings_for_desc(&desc);
+
+    let game_dir = dir.path().join("genshin");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::write(game_dir.join("YuanShen.exe"), b"").unwrap();
+    std::fs::write(game_dir.join("GenshinImpact.exe"), b"").unwrap();
+
+    for region in [Region::Cn, Region::Global] {
+        let hooks = genshin.launch_hooks(region, &paths, &gs).unwrap();
+        assert_eq!(hooks.len(), 1);
+        let hook_refs: Vec<&dyn hoyo_core::LaunchHook> =
+            hooks.iter().map(|h| h.as_ref()).collect();
+
+        let req = LaunchRequest {
+            module: &genshin,
+            region,
+            game_dir: &game_dir,
+            prefix_dir: &cfg.resolve_prefix_dir(&desc),
+            proton_path: &PathBuf::from("/opt/dwproton"),
+            config: &cfg,
+            umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
+            gamemode_path: None,
+            gpus: &[],
+            log_file: paths.logs_dir.join("hk4e.log"),
+        };
+        let spec = build_launch_spec(&req, &hook_refs).unwrap();
+        let expected_cmd = format!("{} 144 3000", shlex_quote(&bin_path.to_string_lossy()));
+        assert_eq!(
+            spec.env.get("PROTON_REMOTE_DEBUG_CMD").map(String::as_str),
+            Some(expected_cmd.as_str())
+        );
+        assert_eq!(
+            spec.env
+                .get("PRESSURE_VESSEL_FILESYSTEMS_RO")
+                .map(String::as_str),
+            Some(format!("/custom/ro:{}", managed_dir.display()).as_str())
+        );
+    }
+
+    // 用户显式设置 PROTON_REMOTE_DEBUG_CMD 时，钩子不得覆盖。
+    cfg.game_settings_mut(&GameKey::new("genshin"))
+        .extra_env
+        .insert("PROTON_REMOTE_DEBUG_CMD".into(), "/my/tool.exe 1".into());
+    let gs_override = cfg.game_settings_for_desc(&desc);
+    let hooks = genshin.launch_hooks(Region::Cn, &paths, &gs_override).unwrap();
+    let hook_refs: Vec<&dyn hoyo_core::LaunchHook> = hooks.iter().map(|h| h.as_ref()).collect();
+    let req = LaunchRequest {
+        module: &genshin,
+        region: Region::Cn,
+        game_dir: &game_dir,
+        prefix_dir: &cfg.resolve_prefix_dir(&desc),
+        proton_path: &PathBuf::from("/opt/dwproton"),
+        config: &cfg,
+        umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
+        gamemode_path: None,
+        gpus: &[],
+        log_file: paths.logs_dir.join("hk4e_cn.log"),
+    };
+    let spec = build_launch_spec(&req, &hook_refs).unwrap();
+    assert_eq!(
+        spec.env.get("PROTON_REMOTE_DEBUG_CMD").map(String::as_str),
+        Some("/my/tool.exe 1")
+    );
+}
+
+#[test]
+fn fps_unlocker_shlex_quote_interval_guard_and_custom_validation() {
+    assert_eq!(shlex_quote("/simple/fpsunlock.exe"), "/simple/fpsunlock.exe");
+    assert_eq!(
+        shlex_quote("/path with spaces/it's/fpsunlock.exe"),
+        "'/path with spaces/it'\"'\"'s/fpsunlock.exe'"
+    );
+
+    let hook = FpsUnlockerHook {
+        binary_path: PathBuf::from("/opt/my tools/fps'unlock.exe"),
+        target_fps: 0,
+        interval_ms: 0,
+    };
+    assert_eq!(
+        hook.format_remote_debug_cmd(),
+        "'/opt/my tools/fps'\"'\"'unlock.exe' 1 5000"
+    );
+
+    let dir = tempdir().unwrap();
+    let managed = dir.path().join("managed");
+    let missing = dir.path().join("missing.exe");
+    assert!(resolve_fps_unlocker(&managed, Some(&missing)).is_err());
+
+    let invalid = dir.path().join("invalid.exe");
+    std::fs::write(&invalid, b"<html>not a pe file</html>").unwrap();
+    assert!(resolve_fps_unlocker(&managed, Some(&invalid)).is_err());
+
+    let valid = dir.path().join("valid.exe");
+    std::fs::write(&valid, fake_pe_bytes()).unwrap();
+    let resolved = resolve_fps_unlocker(&managed, Some(&valid))
+        .unwrap()
+        .unwrap();
+    assert!(resolved.is_custom);
+    assert_eq!(resolved.binary_path, valid);
+}
+
+#[tokio::test]
+async fn fps_unlocker_download_api_redirect_fallback_and_corrupt_protection() {
+    async fn spawn_mock<F>(handler: F) -> String
+    where
+        F: Fn(&str) -> (String, Vec<(&'static str, String)>, Vec<u8>) + Send + Sync + 'static,
+    {
+        let handler = std::sync::Arc::new(handler);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let handler = std::sync::Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, headers, body) = handler(path);
+                    let mut head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    let client = build_http_client().unwrap();
+    let pe = fake_pe_bytes();
+
+    // 1. Codeberg API 正常返回 -> 下载并落盘元数据
+    let pe_api = pe.clone();
+    let base_slot: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
+    let base_slot_srv = std::sync::Arc::clone(&base_slot);
+    let api_base = spawn_mock(move |path| {
+        let base = base_slot_srv.lock().unwrap().clone();
+        if path == "/api/v1/repos/mkrsym1/fpsunlock/releases/latest" {
+            let body = serde_json::json!({
+                "tag_name": "v1.2.4",
+                "assets": [{
+                    "name": "fpsunlock.exe",
+                    "browser_download_url": format!("{base}/dl/v1.2.4/fpsunlock.exe"),
+                    "size": pe_api.len()
+                }]
+            })
+            .to_string();
+            (
+                "200 OK".into(),
+                vec![("Content-Type", "application/json".into())],
+                body.into_bytes(),
+            )
+        } else if path == "/dl/v1.2.4/fpsunlock.exe" {
+            (
+                "200 OK".into(),
+                vec![("Content-Type", "application/octet-stream".into())],
+                pe_api.clone(),
+            )
+        } else {
+            ("404 Not Found".into(), vec![], b"not found".to_vec())
+        }
+    })
+    .await;
+    *base_slot.lock().unwrap() = api_base.clone();
+
+    let dir = tempdir().unwrap();
+    let managed = dir.path().join("fpsunlock");
+    let installed = download_latest_fps_unlocker_from(&client, &api_base, &managed)
+        .await
+        .unwrap();
+    assert_eq!(installed.version.as_deref(), Some("v1.2.4"));
+    assert!(!installed.is_custom);
+    let meta = read_fps_unlocker_metadata(&managed).unwrap();
+    assert_eq!(meta.tag, "v1.2.4");
+    let resolved = resolve_fps_unlocker(&managed, None).unwrap().unwrap();
+    assert_eq!(resolved.version.as_deref(), Some("v1.2.4"));
+
+    // 2. API 返回 500 -> 回退到 /releases/latest 重定向
+    let pe_redir = pe.clone();
+    let redir_base = spawn_mock(move |path| match path {
+        "/api/v1/repos/mkrsym1/fpsunlock/releases/latest" => (
+            "500 Internal Server Error".into(),
+            vec![],
+            b"err".to_vec(),
+        ),
+        "/mkrsym1/fpsunlock/releases/latest" => (
+            "302 Found".into(),
+            vec![("Location", "/mkrsym1/fpsunlock/releases/tag/v1.2.5".into())],
+            Vec::new(),
+        ),
+        "/mkrsym1/fpsunlock/releases/tag/v1.2.5" => (
+            "200 OK".into(),
+            vec![("Content-Type", "text/html".into())],
+            b"ok".to_vec(),
+        ),
+        "/mkrsym1/fpsunlock/releases/download/v1.2.5/fpsunlock.exe" => (
+            "200 OK".into(),
+            vec![("Content-Type", "application/octet-stream".into())],
+            pe_redir.clone(),
+        ),
+        _ => ("404 Not Found".into(), vec![], b"not found".to_vec()),
+    })
+    .await;
+
+    let installed_redir = download_latest_fps_unlocker_from(&client, &redir_base, &managed)
+        .await
+        .unwrap();
+    assert_eq!(installed_redir.version.as_deref(), Some("v1.2.5"));
+    assert_eq!(
+        read_fps_unlocker_metadata(&managed).unwrap().tag,
+        "v1.2.5"
+    );
+
+    // 3. 下载到无效非 PE 文件时报错，且不破坏已有可用文件
+    let bad_slot: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
+    let bad_slot_srv = std::sync::Arc::clone(&bad_slot);
+    let bad_base = spawn_mock(move |path| {
+        let base = bad_slot_srv.lock().unwrap().clone();
+        if path == "/api/v1/repos/mkrsym1/fpsunlock/releases/latest" {
+            let body = serde_json::json!({
+                "tag_name": "v9.9.9",
+                "assets": [{
+                    "name": "fpsunlock.exe",
+                    "browser_download_url": format!("{base}/bad.exe"),
+                    "size": 12
+                }]
+            })
+            .to_string();
+            (
+                "200 OK".into(),
+                vec![("Content-Type", "application/json".into())],
+                body.into_bytes(),
+            )
+        } else {
+            (
+                "200 OK".into(),
+                vec![("Content-Type", "text/html".into())],
+                b"<html>error</html>".to_vec(),
+            )
+        }
+    })
+    .await;
+    *bad_slot.lock().unwrap() = bad_base.clone();
+
+    assert!(download_latest_fps_unlocker_from(&client, &bad_base, &managed).await.is_err());
+    let still_valid = resolve_fps_unlocker(&managed, None).unwrap().unwrap();
+    assert_eq!(still_valid.version.as_deref(), Some("v1.2.5"));
 }

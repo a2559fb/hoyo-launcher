@@ -5,8 +5,8 @@ use hoyo_core::api::HypClient;
 use hoyo_core::downloader::region_switch::{self, RegionSwitchSpec, SwitchPlan, SwitchSummary};
 use hoyo_core::downloader::{archive_engine, sophon_engine};
 use hoyo_core::{
-    CoreError, GameConfigIni, GameOptionSpec, GameSettings, HypGameTarget, LocalInstall,
-    ProgressCallback, Region, RemoteGameStatus, Result, TaskContext,
+    CoreError, GameConfigIni, GameOptionKind, GameOptionSpec, GameSettings, HypGameTarget,
+    LocalInstall, ProgressCallback, Region, RemoteGameStatus, Result, TaskContext,
 };
 
 pub const OPT_USE_UMU_STEAM: &str = "use_umu_steam";
@@ -16,9 +16,10 @@ pub fn use_umu_steam_option() -> GameOptionSpec {
         key: OPT_USE_UMU_STEAM.into(),
         title: "注入 UMU_USE_STEAM 与 Vulkan OPWR 禁用".into(),
         subtitle: "默认开启以保证国服原神、星穹铁道及备用 Proton 下反作弊环境一致".into(),
-        default_value: true,
+        kind: GameOptionKind::Bool { default: true },
         show_in_main_view: false,
         main_view_group: None,
+        depends_on: None,
     }
 }
 

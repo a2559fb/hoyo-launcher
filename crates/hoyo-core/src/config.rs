@@ -284,8 +284,14 @@ pub struct GameSettings {
     pub storage_mode: StorageMode,
     pub custom_dirs: BTreeMap<Region, PathBuf>,
     pub voice_langs: Vec<String>,
-    /// 模块声明的布尔开关（如 `dx12`、`use_umu_steam` 以及自定义游戏的 `[[options]]`）。
+    /// 模块声明的布尔开关（如 `dx12`、`use_umu_steam`、`fps_unlock` 以及自定义游戏的 `[[options]]`）。
     pub options: BTreeMap<String, bool>,
+    /// 模块声明的整数选项（如 `fps_unlock_target`、`fps_unlock_interval_ms`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub int_options: BTreeMap<String, i64>,
+    /// 模块声明的字符串选项（如可选的自定义工具路径）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub string_options: BTreeMap<String, String>,
     pub proton_override: Option<PathBuf>,
     pub prefix_override: Option<PathBuf>,
     pub gamemode_override: Option<bool>,
@@ -312,6 +318,8 @@ impl GameSettings {
                 default_voice_langs.to_vec()
             },
             options: BTreeMap::new(),
+            int_options: BTreeMap::new(),
+            string_options: BTreeMap::new(),
             proton_override: None,
             prefix_override: None,
             gamemode_override: None,
@@ -340,6 +348,33 @@ impl GameSettings {
 
     pub fn set_bool_option(&mut self, key: impl Into<String>, value: bool) {
         self.options.insert(key.into(), value);
+    }
+
+    pub fn int_option(&self, key: &str, default: i64) -> i64 {
+        self.int_options.get(key).copied().unwrap_or(default)
+    }
+
+    pub fn set_int_option(&mut self, key: impl Into<String>, value: i64) {
+        self.int_options.insert(key.into(), value);
+    }
+
+    pub fn string_option(&self, key: &str) -> Option<&str> {
+        self.string_options
+            .get(key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_string_option(&mut self, key: impl Into<String>, value: Option<String>) {
+        let key = key.into();
+        match value.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(v) => {
+                self.string_options.insert(key, v);
+            }
+            None => {
+                self.string_options.remove(&key);
+            }
+        }
     }
 }
 

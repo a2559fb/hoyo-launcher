@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use hoyo_core::{
-    GameId, GameKey, GpuMode, PrefixMode, ProtonResolution, Region, StorageMode,
+    GameId, GameKey, GameOptionKind, GpuMode, PrefixMode, ProtonResolution, Region, StorageMode,
 };
 
 use crate::state::{AppState, progress_subtitle};
@@ -35,6 +35,24 @@ pub struct GameViewCallbacks {
     pub on_open_winecfg: Rc<dyn Fn()>,
     pub on_refresh_metadata: Rc<dyn Fn()>,
     pub on_toggle_option: Rc<dyn Fn(String, bool)>,
+    pub on_set_int_option: Rc<dyn Fn(String, i64)>,
+}
+
+enum RenderedOptionControl {
+    Bool {
+        key: String,
+        default: bool,
+        depends_on: Option<String>,
+        row: adw::SwitchRow,
+    },
+    Int {
+        key: String,
+        default: i64,
+        min: i64,
+        max: i64,
+        depends_on: Option<String>,
+        row: adw::SpinRow,
+    },
 }
 
 pub struct GameView {
@@ -64,9 +82,10 @@ pub struct GameView {
     pause_btn: gtk::Button,
     module_options_container: gtk::Box,
     rendered_options_key: RefCell<Option<GameKey>>,
-    option_switches: RefCell<Vec<(String, adw::SwitchRow)>>,
+    option_controls: RefCell<Vec<RenderedOptionControl>>,
     options_suppress: Rc<Cell<bool>>,
     on_toggle_option: Rc<dyn Fn(String, bool)>,
+    on_set_int_option: Rc<dyn Fn(String, i64)>,
     row_proton: adw::ActionRow,
     row_prefix: adw::ActionRow,
     row_winecfg_btn: gtk::Button,
@@ -380,9 +399,10 @@ impl GameView {
             pause_btn,
             module_options_container,
             rendered_options_key: RefCell::new(None),
-            option_switches: RefCell::new(Vec::new()),
+            option_controls: RefCell::new(Vec::new()),
             options_suppress: Rc::new(Cell::new(false)),
             on_toggle_option: cb.on_toggle_option,
+            on_set_int_option: cb.on_set_int_option,
             row_proton,
             row_prefix,
             row_winecfg_btn,
@@ -418,6 +438,7 @@ impl GameView {
         let remote_pre = remote.and_then(|r| r.pre_version.as_deref());
         let local_pre = st.predownload_meta(&desc, region);
         let running = st.running_games.contains(&id);
+        let launching = st.launching_games.contains(&id);
         let storage_mode = st.config.effective_storage_mode(&desc);
         let task_active = st.active_task.as_ref().is_some_and(|t| {
             t.game_id == id
@@ -484,6 +505,8 @@ impl GameView {
             self.primary_btn.remove_css_class("suggested-action");
             self.primary_btn.add_css_class("destructive-action");
             ("停止游戏", PrimaryAction::Stop, true)
+        } else if launching {
+            ("准备启动…", PrimaryAction::Busy, false)
         } else if task_active {
             ("进行中…", PrimaryAction::Busy, false)
         } else if needs_switch {
@@ -659,53 +682,131 @@ impl GameView {
             while let Some(child) = self.module_options_container.first_child() {
                 self.module_options_container.remove(&child);
             }
-            let mut switches = Vec::new();
+            let mut controls = Vec::new();
             if !main_opts.is_empty() {
-                let mut groups: std::collections::BTreeMap<String, adw::PreferencesGroup> =
-                    std::collections::BTreeMap::new();
+                let mut groups: Vec<(String, adw::PreferencesGroup)> = Vec::new();
                 for opt in &main_opts {
                     let group_title = opt
                         .main_view_group
                         .clone()
                         .unwrap_or_else(|| "游戏选项".into());
-                    let group = groups.entry(group_title.clone()).or_insert_with(|| {
+                    let group = if let Some((_, existing)) =
+                        groups.iter().find(|(title, _)| title == &group_title)
+                    {
+                        existing.clone()
+                    } else {
                         let g = adw::PreferencesGroup::new();
                         g.set_title(&group_title);
+                        groups.push((group_title, g.clone()));
                         g
-                    });
-                    let sw = adw::SwitchRow::builder()
-                        .title(&opt.title)
-                        .subtitle(&opt.subtitle)
-                        .build();
-                    let suppress = self.options_suppress.clone();
-                    let on_toggle = self.on_toggle_option.clone();
-                    let opt_key = opt.key.clone();
-                    sw.connect_active_notify(move |row| {
-                        if !suppress.get() {
-                            on_toggle(opt_key.clone(), row.is_active());
+                    };
+
+                    match opt.kind {
+                        GameOptionKind::Bool { default } => {
+                            let sw = adw::SwitchRow::builder()
+                                .title(&opt.title)
+                                .subtitle(&opt.subtitle)
+                                .build();
+                            let suppress = self.options_suppress.clone();
+                            let on_toggle = self.on_toggle_option.clone();
+                            let opt_key = opt.key.clone();
+                            sw.connect_active_notify(move |row| {
+                                if !suppress.get() {
+                                    on_toggle(opt_key.clone(), row.is_active());
+                                }
+                            });
+                            group.add(&sw);
+                            controls.push(RenderedOptionControl::Bool {
+                                key: opt.key.clone(),
+                                default,
+                                depends_on: opt.depends_on.clone(),
+                                row: sw,
+                            });
                         }
-                    });
-                    group.add(&sw);
-                    switches.push((opt.key.clone(), sw));
+                        GameOptionKind::Int {
+                            default,
+                            min,
+                            max,
+                            step,
+                        } => {
+                            let spin = adw::SpinRow::with_range(min as f64, max as f64, step as f64);
+                            spin.set_title(&opt.title);
+                            spin.set_subtitle(&opt.subtitle);
+                            spin.set_digits(0);
+                            spin.set_numeric(true);
+                            let suppress = self.options_suppress.clone();
+                            let on_set_int = self.on_set_int_option.clone();
+                            let opt_key = opt.key.clone();
+                            spin.connect_value_notify(move |row| {
+                                if !suppress.get() {
+                                    let val = (row.value().round() as i64).clamp(min, max);
+                                    on_set_int(opt_key.clone(), val);
+                                }
+                            });
+                            group.add(&spin);
+                            controls.push(RenderedOptionControl::Int {
+                                key: opt.key.clone(),
+                                default,
+                                min,
+                                max,
+                                depends_on: opt.depends_on.clone(),
+                                row: spin,
+                            });
+                        }
+                    }
                 }
-                for group in groups.into_values() {
+                for (_, group) in groups {
                     self.module_options_container.append(&group);
                 }
             }
             self.module_options_container
                 .set_visible(!main_opts.is_empty());
-            *self.option_switches.borrow_mut() = switches;
+            *self.option_controls.borrow_mut() = controls;
             *self.rendered_options_key.borrow_mut() = Some(key.clone());
         }
 
-        self.options_suppress.set(true);
-        for (opt_key, sw) in self.option_switches.borrow().iter() {
-            let default_val = main_opts
+        let is_dep_enabled = |dep: Option<&str>| -> bool {
+            let Some(dep_key) = dep else {
+                return true;
+            };
+            let dep_default = options
                 .iter()
-                .find(|o| &o.key == opt_key)
-                .map(|o| o.default_value)
+                .find(|o| o.key == dep_key)
+                .and_then(|o| o.default_bool())
                 .unwrap_or(false);
-            sw.set_active(gs.bool_option(opt_key, default_val));
+            gs.bool_option(dep_key, dep_default)
+        };
+
+        self.options_suppress.set(true);
+        for ctrl in self.option_controls.borrow().iter() {
+            match ctrl {
+                RenderedOptionControl::Bool {
+                    key: opt_key,
+                    default,
+                    depends_on,
+                    row,
+                } => {
+                    let active = gs.bool_option(opt_key, *default);
+                    if row.is_active() != active {
+                        row.set_active(active);
+                    }
+                    row.set_sensitive(is_dep_enabled(depends_on.as_deref()));
+                }
+                RenderedOptionControl::Int {
+                    key: opt_key,
+                    default,
+                    min,
+                    max,
+                    depends_on,
+                    row,
+                } => {
+                    let val = gs.int_option(opt_key, *default).clamp(*min, *max);
+                    if (row.value().round() as i64) != val {
+                        row.set_value(val as f64);
+                    }
+                    row.set_sensitive(is_dep_enabled(depends_on.as_deref()));
+                }
+            }
         }
         self.options_suppress.set(false);
     }

@@ -3,6 +3,7 @@ pub mod config;
 pub mod custom;
 pub mod downloader;
 pub mod error;
+pub mod fps_unlock;
 pub mod game;
 pub mod gpu;
 pub mod hyp_auto;
@@ -22,6 +23,15 @@ pub use custom::{
     save_custom_game_toml_with_comment, validate_custom_config,
 };
 pub use error::{CoreError, Result};
+pub use fps_unlock::{
+    DEFAULT_FPS_UNLOCK_HOST, FPS_UNLOCK_BINARY_NAME, FPS_UNLOCK_DEFAULT_INTERVAL_MS,
+    FPS_UNLOCK_DEFAULT_TARGET, FPS_UNLOCK_MAX_INTERVAL_MS, FPS_UNLOCK_MAX_TARGET,
+    FPS_UNLOCK_METADATA_NAME, FPS_UNLOCK_MIN_INTERVAL_MS, FPS_UNLOCK_MIN_TARGET, FPS_UNLOCK_REPO,
+    FpsUnlockerHook, FpsUnlockerInstall, FpsUnlockerMetadata, FpsUnlockerRelease,
+    download_latest_fps_unlocker, download_latest_fps_unlocker_from,
+    find_latest_fps_unlocker_release, find_latest_fps_unlocker_release_from, is_valid_pe_file,
+    managed_fps_unlocker_dir, read_fps_unlocker_metadata, resolve_fps_unlocker, shlex_quote,
+};
 pub use game::{
     GameConfigIni, GameId, HypGameTarget, LocalInstall, LocalInstallMeta, Region, VOICE_LANGUAGES,
     read_merged_active_region, resolve_game_dir, write_merged_active_region,
@@ -34,9 +44,9 @@ pub use hyp_auto::{
     discover_hyp_games, load_hyp_catalog_cache, parse_hyp_catalogs, save_hyp_catalog_cache,
 };
 pub use module::{
-    BackgroundSource, BoxFuture, GameCapabilities, GameDescriptor, GameKey, GameModule,
-    GameOptionSpec, GameRegistry, GameTier, LaunchTarget, ProgressCallback, RemoteGameStatus,
-    TaskContext,
+    BackgroundSource, BoxFuture, CompanionToolSpec, CompanionToolStatus, GameCapabilities,
+    GameDescriptor, GameKey, GameModule, GameOptionKind, GameOptionSpec, GameRegistry, GameTier,
+    LaunchTarget, ProgressCallback, RemoteGameStatus, TaskContext,
 };
 pub use paths::LauncherPaths;
 pub use proton::{

@@ -3,10 +3,13 @@ use gtk4 as gtk;
 use libadwaita as adw;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use hoyo_core::{GameModule, GpuMode, Region, StorageMode, VOICE_LANGUAGES};
+use hoyo_core::{
+    GameKey, GameModule, GameOptionKind, GpuMode, Region, StorageMode, VOICE_LANGUAGES,
+};
 
 use crate::state::AppState;
 
@@ -15,6 +18,7 @@ pub fn show_game_settings_dialog(
     state: Rc<RefCell<AppState>>,
     module: Arc<dyn GameModule>,
     on_changed: Rc<dyn Fn()>,
+    on_update_tool: Rc<dyn Fn(GameKey, String)>,
 ) {
     let desc = module.descriptor();
     let key = desc.key.clone();
@@ -86,27 +90,92 @@ pub fn show_game_settings_dialog(
     let launch_group = adw::PreferencesGroup::new();
     launch_group.set_title("启动参数与兼容覆盖");
 
-    for opt in desc.options.iter().filter(|o| !o.show_in_main_view) {
-        let sw = adw::SwitchRow::builder()
-            .title(&opt.title)
-            .subtitle(&opt.subtitle)
-            .active(gs.bool_option(&opt.key, opt.default_value))
-            .build();
+    let dep_rows: Rc<RefCell<Vec<(String, gtk::Widget)>>> = Rc::new(RefCell::new(Vec::new()));
+    let refresh_deps: Rc<dyn Fn()> = {
         let state = state.clone();
-        let on_changed = on_changed.clone();
+        let dep_rows = dep_rows.clone();
+        let desc_options = desc.options.clone();
         let key_c = key.clone();
-        let opt_key = opt.key.clone();
-        sw.connect_active_notify(move |row| {
-            state
-                .borrow_mut()
-                .config
-                .game_settings_mut(&key_c)
-                .set_bool_option(opt_key.clone(), row.is_active());
-            state.borrow().save_config();
-            on_changed();
-        });
-        launch_group.add(&sw);
+        Rc::new(move || {
+            let st = state.borrow();
+            let gs = st.config.game_settings(&key_c);
+            for (dep_key, widget) in dep_rows.borrow().iter() {
+                let dep_default = desc_options
+                    .iter()
+                    .find(|o| &o.key == dep_key)
+                    .and_then(|o| o.default_bool())
+                    .unwrap_or(false);
+                widget.set_sensitive(gs.bool_option(dep_key, dep_default));
+            }
+        })
+    };
+
+    for opt in desc.options.iter().filter(|o| !o.show_in_main_view) {
+        match opt.kind {
+            GameOptionKind::Bool { default } => {
+                let sw = adw::SwitchRow::builder()
+                    .title(&opt.title)
+                    .subtitle(&opt.subtitle)
+                    .active(gs.bool_option(&opt.key, default))
+                    .build();
+                let state = state.clone();
+                let on_changed = on_changed.clone();
+                let refresh_deps = refresh_deps.clone();
+                let key_c = key.clone();
+                let opt_key = opt.key.clone();
+                sw.connect_active_notify(move |row| {
+                    state
+                        .borrow_mut()
+                        .config
+                        .game_settings_mut(&key_c)
+                        .set_bool_option(opt_key.clone(), row.is_active());
+                    state.borrow().save_config();
+                    refresh_deps();
+                    on_changed();
+                });
+                if let Some(ref dep_key) = opt.depends_on {
+                    dep_rows
+                        .borrow_mut()
+                        .push((dep_key.clone(), sw.clone().upcast()));
+                }
+                launch_group.add(&sw);
+            }
+            GameOptionKind::Int {
+                default,
+                min,
+                max,
+                step,
+            } => {
+                let spin = adw::SpinRow::with_range(min as f64, max as f64, step as f64);
+                spin.set_title(&opt.title);
+                spin.set_subtitle(&opt.subtitle);
+                spin.set_digits(0);
+                spin.set_numeric(true);
+                spin.set_value(gs.int_option(&opt.key, default).clamp(min, max) as f64);
+                let state = state.clone();
+                let on_changed = on_changed.clone();
+                let key_c = key.clone();
+                let opt_key = opt.key.clone();
+                spin.connect_value_notify(move |row| {
+                    let val = (row.value().round() as i64).clamp(min, max);
+                    state
+                        .borrow_mut()
+                        .config
+                        .game_settings_mut(&key_c)
+                        .set_int_option(opt_key.clone(), val);
+                    state.borrow().save_config();
+                    on_changed();
+                });
+                if let Some(ref dep_key) = opt.depends_on {
+                    dep_rows
+                        .borrow_mut()
+                        .push((dep_key.clone(), spin.clone().upcast()));
+                }
+                launch_group.add(&spin);
+            }
+        }
     }
+    refresh_deps();
 
     let gm_combo = adw::ComboRow::builder()
         .title("GameMode 覆盖")
@@ -221,7 +290,168 @@ pub fn show_game_settings_dialog(
     launch_group.add(&env_row);
     page.add(&launch_group);
 
-    // === 3. 语音包（仅模块支持时显示） ===
+    // === 3. 伴随工具（仅模块声明时渲染，如可选的 FPS 解锁器） ===
+    for tool in module.companion_tools() {
+        let tool_group = adw::PreferencesGroup::new();
+        tool_group.set_title(&tool.settings_group);
+        tool_group.set_description(Some(&tool.subtitle));
+
+        let (tool_status, is_updating) = {
+            let st = state.borrow();
+            let gs_now = st.config.game_settings_for_desc(&desc);
+            let status = module.companion_tool_status(&tool.id, &st.paths, &gs_now);
+            let updating = st
+                .updating_tools
+                .contains(&(key.clone(), tool.id.clone()));
+            (status, updating)
+        };
+        let installed = tool_status.as_ref().is_some_and(|s| s.installed);
+        let status_subtitle = tool_status
+            .as_ref()
+            .map(|s| s.summary.clone())
+            .unwrap_or_else(|| "未知状态".into());
+
+        let status_row = adw::ActionRow::builder()
+            .title(&tool.title)
+            .subtitle(&status_subtitle)
+            .build();
+        status_row.set_subtitle_lines(2);
+
+        let action_btn = gtk::Button::with_label(if is_updating {
+            "更新中…"
+        } else if installed {
+            "更新"
+        } else {
+            "下载"
+        });
+        action_btn.set_valign(gtk::Align::Center);
+        action_btn.set_sensitive(!is_updating);
+        {
+            let dialog_ref = dialog.clone();
+            let on_update_tool = on_update_tool.clone();
+            let key_c = key.clone();
+            let tool_id = tool.id.clone();
+            action_btn.connect_clicked(move |_| {
+                dialog_ref.close();
+                on_update_tool(key_c.clone(), tool_id.clone());
+            });
+        }
+        status_row.add_suffix(&action_btn);
+        tool_group.add(&status_row);
+
+        if let Some(path_key) = tool.custom_path_option_key {
+            let path_title = tool
+                .custom_path_title
+                .unwrap_or_else(|| "自定义工具路径（可选）".into());
+            let default_sub = tool
+                .custom_path_subtitle
+                .unwrap_or_else(|| "未指定时使用启动器自动管理的副本".into());
+            let current_custom = gs.string_option(&path_key).map(str::to_string);
+
+            let path_row = adw::ActionRow::builder()
+                .title(&path_title)
+                .subtitle(current_custom.as_deref().unwrap_or(&default_sub))
+                .build();
+            path_row.set_subtitle_lines(2);
+
+            let reset_btn = gtk::Button::with_label("重置");
+            reset_btn.add_css_class("flat");
+            reset_btn.set_valign(gtk::Align::Center);
+            reset_btn.set_tooltip_text(Some("恢复使用启动器受管文件"));
+            reset_btn.set_visible(current_custom.is_some());
+
+            let pick_btn = gtk::Button::with_label("选择…");
+            pick_btn.set_valign(gtk::Align::Center);
+
+            {
+                let state = state.clone();
+                let module = module.clone();
+                let desc = desc.clone();
+                let key_c = key.clone();
+                let tool_id = tool.id.clone();
+                let path_key_c = path_key.clone();
+                let default_sub_c = default_sub.clone();
+                let path_row_c = path_row.clone();
+                let status_row_c = status_row.clone();
+                let reset_btn_c = reset_btn.clone();
+                let on_changed = on_changed.clone();
+                reset_btn.connect_clicked(move |_| {
+                    let status_sub = {
+                        let mut st = state.borrow_mut();
+                        st.config
+                            .game_settings_mut(&key_c)
+                            .set_string_option(path_key_c.clone(), None);
+                        st.save_config();
+                        let gs_now = st.config.game_settings_for_desc(&desc);
+                        module
+                            .companion_tool_status(&tool_id, &st.paths, &gs_now)
+                            .map(|s| s.summary)
+                    };
+                    path_row_c.set_subtitle(&default_sub_c);
+                    if let Some(sub) = status_sub {
+                        status_row_c.set_subtitle(&sub);
+                    }
+                    reset_btn_c.set_visible(false);
+                    on_changed();
+                });
+            }
+
+            {
+                let parent = parent.clone();
+                let state = state.clone();
+                let module = module.clone();
+                let desc = desc.clone();
+                let key_c = key.clone();
+                let tool_id = tool.id.clone();
+                let path_key_c = path_key.clone();
+                let path_title_c = path_title.clone();
+                let path_row_c = path_row.clone();
+                let status_row_c = status_row.clone();
+                let reset_btn_c = reset_btn.clone();
+                let on_changed = on_changed.clone();
+                pick_btn.connect_clicked(move |_| {
+                    let state = state.clone();
+                    let module = module.clone();
+                    let desc = desc.clone();
+                    let key_c = key_c.clone();
+                    let tool_id = tool_id.clone();
+                    let path_key_c = path_key_c.clone();
+                    let path_row_c = path_row_c.clone();
+                    let status_row_c = status_row_c.clone();
+                    let reset_btn_c = reset_btn_c.clone();
+                    let on_changed = on_changed.clone();
+                    pick_file(&parent, &path_title_c, move |picked: PathBuf| {
+                        let picked_str = picked.to_string_lossy().into_owned();
+                        let status_sub = {
+                            let mut st = state.borrow_mut();
+                            st.config
+                                .game_settings_mut(&key_c)
+                                .set_string_option(path_key_c.clone(), Some(picked_str.clone()));
+                            st.save_config();
+                            let gs_now = st.config.game_settings_for_desc(&desc);
+                            module
+                                .companion_tool_status(&tool_id, &st.paths, &gs_now)
+                                .map(|s| s.summary)
+                        };
+                        path_row_c.set_subtitle(&picked_str);
+                        if let Some(sub) = status_sub {
+                            status_row_c.set_subtitle(&sub);
+                        }
+                        reset_btn_c.set_visible(true);
+                        on_changed();
+                    });
+                });
+            }
+
+            path_row.add_suffix(&reset_btn);
+            path_row.add_suffix(&pick_btn);
+            tool_group.add(&path_row);
+        }
+
+        page.add(&tool_group);
+    }
+
+    // === 4. 语音包（仅模块支持时显示） ===
     if desc.capabilities.supports_voice_packs {
         let voice_group = adw::PreferencesGroup::new();
         voice_group.set_title("语音包语言");
@@ -258,6 +488,20 @@ pub fn show_game_settings_dialog(
 
     dialog.add(&page);
     dialog.present(Some(parent));
+}
+
+fn pick_file<F>(parent: &adw::ApplicationWindow, title: &str, on_pick: F)
+where
+    F: Fn(PathBuf) + 'static,
+{
+    let chooser = gtk::FileDialog::builder().title(title).modal(true).build();
+    chooser.open(Some(parent), gtk::gio::Cancellable::NONE, move |res| {
+        if let Ok(file) = res
+            && let Some(path) = file.path()
+        {
+            on_pick(path);
+        }
+    });
 }
 
 pub fn show_log_dialog(parent: &adw::ApplicationWindow, title: &str, path: &std::path::Path) {

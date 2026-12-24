@@ -10,6 +10,7 @@
   - 合并模式：`GenshinImpact`、`StarRail`、`ZenlessZoneZero`（缓存位于同级 `.region_cache/`）
 - Wine Prefix 目录：`~/Games/HoYoLauncher/prefixes`（默认按游戏名隔离，如 `GenshinImpact`、`StarRail`）
 - 受管 dwproton：`~/.local/share/hoyo-launcher/runners`
+- 受管伴随工具（如原神 `fpsunlock.exe`）：`~/.local/share/hoyo-launcher/tools/fpsunlock`
 - 下载断点状态：`~/.local/share/hoyo-launcher/state`（含 `hyp_catalog_cache.json`）
 - 启动日志：`~/.local/state/hoyo-launcher/logs/<log_name>.log`
 - winecfg 日志：`~/.local/state/hoyo-launcher/logs/<key>-winecfg.log`
@@ -48,6 +49,20 @@
 ## 预下载
 
 当官方开启新版本预下载时，主页面「启动游戏」旁会出现「预下载 vX.Y.Z」按钮。下载内容暂存在游戏目录内的 `.predownload/` 中，不会影响当前版本正常游玩。正式服更新后，主按钮会变为「应用预下载」，点击即可快速完成更新。
+
+## 原神解锁帧率限制
+
+原神模块集成社区开源工具 [mkrsym1/fpsunlock](https://codeberg.org/mkrsym1/fpsunlock)（MIT，同时支持国服 `YuanShen.exe` 与国际服 `GenshinImpact.exe`），通过 Proton 内置 `PROTON_REMOTE_DEBUG_CMD` 在同一 `umu-run` / `WINEPREFIX` 内并行运行（游戏退出时自动结束，不修改任何游戏文件）。
+
+1. **开启与设置目标帧率**：在左侧选中原神后，主界面「**帧率解锁**」卡片中打开「解锁帧率限制」并设置「目标帧率上限 (FPS)」（默认 `120`，范围 `30–360`）。
+   - 游戏内设置界面仍会显示 60 FPS，可用 MangoHud 等帧率监控工具确认实际生效。
+   - 首次开启后点击「启动游戏」时，启动器会自动从 Codeberg 下载 `fpsunlock.exe` 到 `~/.local/share/hoyo-launcher/tools/fpsunlock/`（**不会**放入游戏安装目录）。
+2. **进阶选项与更新工具**：打开右上角「**当前游戏设置**」弹窗：
+   - **启动参数与兼容覆盖 → 帧率重写入间隔 (ms)**：默认 `5000` 毫秒，用于防止进出副本或打开设置后被游戏重置回 60 FPS。
+   - **帧率解锁工具 → mkrsym1/fpsunlock**：查看当前安装状态/版本，原神大版本更新后若解锁失效可点击「更新」拉取最新 Release。
+   - **自定义 fpsunlock.exe 路径（可选）**：离线环境或使用自编译版本时可指定本地文件（请勿放入游戏安装目录内），点击「重置」即可恢复使用启动器受管副本。
+
+> **风险提示**：帧率解锁通过读取/写入游戏进程内存实现，理论上不符合游戏服务条款，请自行评估并承担使用风险。若在「附加环境变量」中手动设置了 `PROTON_REMOTE_DEBUG_CMD`，启动器会优先保留用户配置而跳过内置注入。
 
 ## 绝区零开启 DirectX 12
 
