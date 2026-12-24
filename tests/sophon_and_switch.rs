@@ -488,3 +488,128 @@ async fn predownload_reports_verifying_progress_and_preserves_existing_files() {
         b"current-live-bytes"
     );
 }
+
+#[tokio::test]
+async fn verify_and_repair_reuses_valid_large_chunk_and_repairs_corrupted_chunk() {
+    use std::sync::Mutex;
+
+    let chunk_size = 100 * 1024;
+    let chunk1_data: Vec<u8> = (0..chunk_size).map(|i| (i % 251) as u8).collect();
+    let chunk2_data: Vec<u8> = (0..chunk_size).map(|i| ((i * 7 + 13) % 251) as u8).collect();
+    let mut expected = Vec::with_capacity(chunk1_data.len() + chunk2_data.len());
+    expected.extend_from_slice(&chunk1_data);
+    expected.extend_from_slice(&chunk2_data);
+
+    let comp1 = zstd::stream::encode_all(chunk1_data.as_slice(), 1).unwrap();
+    let comp2 = zstd::stream::encode_all(chunk2_data.as_slice(), 1).unwrap();
+
+    let asset = AssetProperty {
+        asset_name: "data/large.blk".into(),
+        asset_chunks: vec![
+            AssetChunk {
+                chunk_name: "chk_large_1".into(),
+                chunk_decompressed_hash_md5: md5_hex(&chunk1_data),
+                chunk_on_file_offset: 0,
+                chunk_size: comp1.len() as i64,
+                chunk_size_decompressed: chunk1_data.len() as i64,
+                chunk_decompressed_hash_xxh64: 0,
+                chunk_hash_md5: md5_hex(&comp1),
+            },
+            AssetChunk {
+                chunk_name: "chk_large_2".into(),
+                chunk_decompressed_hash_md5: md5_hex(&chunk2_data),
+                chunk_on_file_offset: chunk1_data.len() as i64,
+                chunk_size: comp2.len() as i64,
+                chunk_size_decompressed: chunk2_data.len() as i64,
+                chunk_decompressed_hash_xxh64: 0,
+                chunk_hash_md5: md5_hex(&comp2),
+            },
+        ],
+        asset_type: 0,
+        asset_size: expected.len() as i64,
+        asset_hash_md5: md5_hex(&expected),
+    };
+
+    let mut store = HashMap::new();
+    store.insert("chk_large_1".to_string(), comp1);
+    store.insert("chk_large_2".to_string(), comp2);
+
+    let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let store = store.clone();
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let key = path.trim_start_matches('/').to_string();
+                *hits.lock().unwrap().entry(key.clone()).or_insert(0) += 1;
+                if let Some(body) = store.get(&key) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                } else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let game_dir = tmp.path().join("game");
+    let state_dir = tmp.path().join("state");
+    let file_path = game_dir.join("data/large.blk");
+    std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+
+    // 写入损坏了第 2 个 chunk 的文件（长度与预期一致）。
+    let mut corrupted = expected.clone();
+    corrupted[chunk_size + 10] ^= 0xFF;
+    corrupted[chunk_size + 500] ^= 0x55;
+    std::fs::write(&file_path, &corrupted).unwrap();
+
+    let sources = vec![AssetSource {
+        url_prefix: format!("http://{addr}"),
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![asset],
+    }];
+    let client = build_http_client().unwrap();
+    let control = Arc::new(DownloadControl::new());
+
+    sync_assets_streaming(
+        &client,
+        &game_dir,
+        &state_dir,
+        "test_large_repair",
+        "1.0.0",
+        &sources,
+        None,
+        2,
+        &control,
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+
+    let hit_map = hits.lock().unwrap();
+    assert_eq!(hit_map.get("chk_large_1").copied().unwrap_or(0), 0);
+    assert_eq!(hit_map.get("chk_large_2").copied().unwrap_or(0), 1);
+    assert_eq!(std::fs::read(&file_path).unwrap(), expected);
+}

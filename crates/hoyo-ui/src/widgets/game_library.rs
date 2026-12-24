@@ -44,7 +44,8 @@ fn build_game_library_page(
         let rebuild_slot = rebuild_slot.clone();
         let cb = cb.clone();
         Rc::new(move || {
-            for old in page_holder.borrow_mut().drain(..) {
+            let old_groups: Vec<_> = page_holder.borrow_mut().drain(..).collect();
+            for old in old_groups {
                 page.remove(&old);
             }
 
@@ -104,7 +105,8 @@ fn build_game_library_page(
                                 st.save_config();
                             }
                             (cb.on_changed)();
-                            if let Some(ref r) = *rebuild_slot.borrow() {
+                            let rebuild_fn = rebuild_slot.borrow().clone();
+                            if let Some(r) = rebuild_fn {
                                 r();
                             }
                         });
@@ -128,7 +130,8 @@ fn build_game_library_page(
                                 st.save_config();
                             }
                             (cb.on_changed)();
-                            if let Some(ref r) = *rebuild_slot.borrow() {
+                            let rebuild_fn = rebuild_slot.borrow().clone();
+                            if let Some(r) = rebuild_fn {
                                 r();
                             }
                         });
@@ -225,7 +228,8 @@ fn build_game_library_page(
                             }
                             (cb.on_reload_custom)();
                             (cb.on_toast)("已删除自定义游戏配置".into());
-                            if let Some(ref r) = *rebuild_slot.borrow() {
+                            let rebuild_fn = rebuild_slot.borrow().clone();
+                            if let Some(r) = rebuild_fn {
                                 r();
                             }
                         });
@@ -247,7 +251,8 @@ fn build_game_library_page(
                             st.save_config();
                         }
                         (cb_c.on_changed)();
-                        if let Some(ref r) = *rebuild_slot.borrow() {
+                        let rebuild_fn = rebuild_slot.borrow().clone();
+                        if let Some(r) = rebuild_fn {
                             r();
                         }
                     });
@@ -276,7 +281,8 @@ fn build_game_library_page(
                                 state.clone(),
                                 cb.clone(),
                                 Rc::new(move || {
-                                    if let Some(ref r) = *rebuild_slot_inner.borrow() {
+                                    let rebuild_fn = rebuild_slot_inner.borrow().clone();
+                                    if let Some(r) = rebuild_fn {
                                         r();
                                     }
                                 }),
@@ -321,7 +327,8 @@ fn build_game_library_page(
                         reload_btn.connect_clicked(move |_| {
                             (cb.on_reload_custom)();
                             (cb.on_toast)("已重新加载自定义配置与插件".into());
-                            if let Some(ref r) = *rebuild_slot.borrow() {
+                            let rebuild_fn = rebuild_slot.borrow().clone();
+                            if let Some(r) = rebuild_fn {
                                 r();
                             }
                         });

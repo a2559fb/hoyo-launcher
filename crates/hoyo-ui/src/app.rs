@@ -123,7 +123,8 @@ pub fn run() {
     {
         let lifecycle_slot = lifecycle_slot.clone();
         app.connect_activate(move |app| {
-            if let Some(ref lifecycle) = *lifecycle_slot.borrow() {
+            let lifecycle = lifecycle_slot.borrow().clone();
+            if let Some(lifecycle) = lifecycle {
                 lifecycle.restore_on_activate();
                 return;
             }
@@ -306,7 +307,8 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
         let schedule_bg = schedule_background_for.clone();
         Rc::new(move || {
             state.borrow_mut().ensure_valid_selection();
-            if let Some((ref sb, ref gv)) = *ui_ref.borrow() {
+            let views = ui_ref.borrow().clone();
+            if let Some((sb, gv)) = views {
                 sb.refresh(&state);
                 gv.refresh(&state);
             }
@@ -326,7 +328,8 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                 });
                 (st.sleep_inhibit_reason(), can_verify, bg_req)
             };
-            if let Some(ref act) = *verify_action_slot.borrow() {
+            let act = verify_action_slot.borrow().clone();
+            if let Some(act) = act {
                 act.set_enabled(can_verify);
             }
             if let Some((key, remote_bg)) = bg_req {
@@ -461,7 +464,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                     &managed_root,
                     &control,
                     |dl, total, label| {
-                        let _ = tx.send_blocking(UiEvent::ProtonDownloadProgress {
+                        let _ = tx.try_send(UiEvent::ProtonDownloadProgress {
                             downloaded: dl,
                             total,
                             label: label.to_string(),
@@ -481,23 +484,25 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
         })
     };
 
-    let start_install_or_update: Rc<dyn Fn(GameId, bool)> = {
+    let start_install_or_update: Rc<dyn Fn(bool)> = {
         let state = state.clone();
         let ctx = ctx.clone();
         let refresh_all = refresh_all.clone();
         let show_toast = show_toast.clone();
-        Rc::new(move |id, is_verify| {
-            let (module, display_name, games_dir, game_dir, state_dir, voices, conc, control) = {
+        Rc::new(move |is_verify| {
+            let (module, id, display_name, games_dir, game_dir, state_dir, voices, conc, control) = {
                 let mut st = state.borrow_mut();
                 if st.active_task.is_some() {
                     drop(st);
                     show_toast("已有任务进行中，请等待完成或取消".into());
                     return;
                 }
-                let Some(module) = st.module(&id.key) else {
+                let Some(module) = st.selected_module() else {
                     return;
                 };
                 let desc = module.descriptor();
+                let region = st.current_region_for(&desc);
+                let id = GameId::new(desc.key.clone(), region);
                 let gs = st.config.game_settings_for_desc(&desc);
                 let control = Arc::new(DownloadControl::new());
                 let label = if is_verify {
@@ -523,9 +528,10 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                 st.task_handles.insert(id.clone(), control.clone());
                 (
                     module,
+                    id,
                     desc.display_name.clone(),
                     st.config.games_dir.clone(),
-                    st.config.resolve_game_dir(&desc, id.region),
+                    st.config.resolve_game_dir(&desc, region),
                     st.paths.state_dir.clone(),
                     gs.voice_langs,
                     st.config.download_concurrency,
@@ -549,7 +555,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                 let tx_prog = tx.clone();
                 let id_prog = id.clone();
                 let cb = Box::new(move |p: TransferProgress| {
-                    let _ = tx_prog.send_blocking(UiEvent::TaskProgress {
+                    let _ = tx_prog.try_send(UiEvent::TaskProgress {
                         game_id: id_prog.clone(),
                         progress: p,
                     });
@@ -661,7 +667,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         id.region,
                         task_ctx,
                         Box::new(move |p| {
-                            let _ = tx_prog.send_blocking(UiEvent::TaskProgress {
+                            let _ = tx_prog.try_send(UiEvent::TaskProgress {
                                 game_id: id_prog.clone(),
                                 progress: p,
                             });
@@ -769,7 +775,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         id.region,
                         task_ctx,
                         Box::new(move |p| {
-                            let _ = tx_prog.send_blocking(UiEvent::TaskProgress {
+                            let _ = tx_prog.try_send(UiEvent::TaskProgress {
                                 game_id: id_prog.clone(),
                                 progress: p,
                             });
@@ -899,7 +905,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         to,
                         task_ctx,
                         Box::new(move |p| {
-                            let _ = tx_prog.send_blocking(UiEvent::TaskProgress {
+                            let _ = tx_prog.try_send(UiEvent::TaskProgress {
                                 game_id: id_prog.clone(),
                                 progress: p,
                             });
@@ -1210,7 +1216,8 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
             let running = ctx.running.clone();
             let tx = ctx.tx.clone();
             ctx.rt.spawn(async move {
-                if let Some(mut game) = running.lock().await.remove(&id) {
+                let game = running.lock().await.remove(&id);
+                if let Some(mut game) = game {
                     let _ = game.kill().await;
                     let _ = game.wait().await;
                     let _ = tx
@@ -1490,12 +1497,9 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
     // 注册窗口 Action（仅保留 Hero ⋮ 菜单实际引用的唯一维护动作）
     {
         let act_verify = gtk::gio::SimpleAction::new("verify-repair", None);
-        let state_c = state.clone();
         let start_iu = start_install_or_update.clone();
         act_verify.connect_activate(move |_, _| {
-            if let Some(id) = state_c.borrow().current_game_id() {
-                start_iu(id, true);
-            }
+            start_iu(true);
         });
         window.add_action(&act_verify);
         *verify_action_slot.borrow_mut() = Some(act_verify);
@@ -1544,7 +1548,6 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
             })
         },
         on_primary_action: {
-            let state = state.clone();
             let launch = launch_current_game.clone();
             let stop = stop_current_game.clone();
             let install = start_install_or_update.clone();
@@ -1553,11 +1556,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
             Rc::new(move |action| match action {
                 PrimaryAction::Launch => launch(),
                 PrimaryAction::Stop => stop(),
-                PrimaryAction::Install | PrimaryAction::Update => {
-                    if let Some(id) = state.borrow().current_game_id() {
-                        install(id, false);
-                    }
-                }
+                PrimaryAction::Install | PrimaryAction::Update => install(false),
                 PrimaryAction::ApplyPredownload => apply_pre(),
                 PrimaryAction::SwitchToSelected => switch_reg(),
                 PrimaryAction::Unavailable | PrimaryAction::Busy => {}

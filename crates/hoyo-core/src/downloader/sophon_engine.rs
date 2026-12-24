@@ -724,10 +724,6 @@ where
 
             for chunk in &asset.asset_chunks {
                 let job_key = format!("{}::{}", rel.display(), chunk.chunk_name);
-                if resume.completed_chunks.contains(&job_key) && chunk_matches_on_disk(&file, chunk)
-                {
-                    continue;
-                }
                 if chunk_matches_on_disk(&file, chunk) {
                     resume.completed_chunks.insert(job_key);
                     continue;
@@ -984,16 +980,26 @@ async fn file_matches_asset_async(path: PathBuf, asset: AssetProperty) -> bool {
 }
 
 fn chunk_matches_on_disk(file: &std::fs::File, chunk: &AssetChunk) -> bool {
+    use md5::{Digest, Md5};
+
     if chunk.chunk_decompressed_hash_md5.is_empty() || chunk.chunk_size_decompressed <= 0 {
         return false;
     }
-    let len = chunk.chunk_size_decompressed as usize;
-    let mut buf = vec![0u8; len];
-    let offset = chunk.chunk_on_file_offset.max(0) as u64;
-    if file.read_exact_at(&mut buf, offset).is_err() {
-        return false;
+    let mut remaining = chunk.chunk_size_decompressed as u64;
+    let mut offset = chunk.chunk_on_file_offset.max(0) as u64;
+    let mut hasher = Md5::new();
+    let mut buf = [0u8; 64 * 1024];
+
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len() as u64) as usize;
+        if file.read_exact_at(&mut buf[..to_read], offset).is_err() {
+            return false;
+        }
+        hasher.update(&buf[..to_read]);
+        offset += to_read as u64;
+        remaining -= to_read as u64;
     }
-    md5_hex(&buf).eq_ignore_ascii_case(&chunk.chunk_decompressed_hash_md5)
+    hex::encode(hasher.finalize()).eq_ignore_ascii_case(&chunk.chunk_decompressed_hash_md5)
 }
 
 fn is_zstd_magic(bytes: &[u8]) -> bool {
