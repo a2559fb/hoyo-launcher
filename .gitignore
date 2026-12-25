@@ -1,0 +1,11 @@
+node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
+.DS_Store
+*.log
+.idea/
+.vscode/
+
+# Prevent staging Rust build artifacts if switching between main and website in the same working tree
+/target/
+/dist/

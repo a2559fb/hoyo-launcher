@@ -1,0 +1,79 @@
+/**
+ * Palette aligned with assets/icons/hoyo-launcher.svg (#3584e4 -> #613583)
+ */
+:root {
+  --vp-c-brand-1: #2a6fd1;
+  --vp-c-brand-2: #3584e4;
+  --vp-c-brand-3: #1c5ab0;
+  --vp-c-brand-soft: rgba(53, 132, 228, 0.14);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #3584e4 15%, #613583 85%);
+  --vp-home-hero-image-background-image: linear-gradient(-45deg, rgba(53, 132, 228, 0.42) 45%, rgba(97, 53, 131, 0.42) 55%);
+  --vp-home-hero-image-filter: blur(52px);
+
+  --vp-button-brand-bg: #3584e4;
+  --vp-button-brand-hover-bg: #2a6fd1;
+  --vp-button-brand-active-bg: #1c5ab0;
+  --vp-button-brand-text: #ffffff;
+}
+
+.dark {
+  --vp-c-brand-1: #62a0ea;
+  --vp-c-brand-2: #4b91e2;
+  --vp-c-brand-3: #3584e4;
+  --vp-c-brand-soft: rgba(98, 160, 234, 0.16);
+
+  --vp-home-hero-name-background: linear-gradient(120deg, #62a0ea 10%, #a577d6 90%);
+  --vp-home-hero-image-background-image: linear-gradient(-45deg, rgba(53, 132, 228, 0.48) 45%, rgba(123, 75, 183, 0.48) 55%);
+}
+
+/* Native flat styles for DownloadPanel */
+.dl-section {
+  margin-top: 16px;
+}
+
+.vp-doc .dl-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin: 0 0 16px;
+  font-size: 0.9rem;
+}
+
+.dl-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--vp-c-brand-1);
+  background-color: var(--vp-c-brand-soft);
+}
+
+.dl-note {
+  color: var(--vp-c-text-2);
+}
+
+.dl-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  margin-left: auto;
+}
+
+.dl-table {
+  display: table !important;
+  width: 100%;
+}
+
+.dl-nowrap {
+  white-space: nowrap;
+}
+
+.dl-pending {
+  color: var(--vp-c-text-3);
+}

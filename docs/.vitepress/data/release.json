@@ -1,0 +1,13 @@
+{
+  "hasRelease": false,
+  "version": "0.1.0",
+  "tag": null,
+  "publishedAt": null,
+  "releaseUrl": "https://github.com/a2559fb/hoyo-launcher/releases",
+  "assets": {
+    "arch": null,
+    "deb": null,
+    "rpm": null,
+    "checksums": null
+  }
+}
