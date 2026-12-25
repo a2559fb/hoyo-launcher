@@ -120,17 +120,19 @@ onMounted(async () => {
 
 <template>
   <div class="dl-section">
-    <p class="dl-meta">
-      <span class="dl-badge">
-        {{ release.hasRelease ? (release.tag || `v${release.version}`) : `v${release.version}` }}
-      </span>
-      <span v-if="release.hasRelease && publishedDate" class="dl-note">
-        发布于 {{ publishedDate }}
-      </span>
-      <span v-else class="dl-note">
-        暂无已发布的 GitHub Release
-      </span>
-      <span class="dl-links">
+    <div class="dl-meta">
+      <div class="dl-meta-info">
+        <span class="dl-badge">
+          {{ release.hasRelease ? (release.tag || `v${release.version}`) : `v${release.version}` }}
+        </span>
+        <span v-if="release.hasRelease && publishedDate" class="dl-note">
+          发布于 {{ publishedDate }}
+        </span>
+        <span v-else class="dl-note">
+          暂无已发布的 GitHub Release
+        </span>
+      </div>
+      <div class="dl-links">
         <a
           v-if="release.assets.checksums"
           :href="release.assets.checksums.url"
@@ -142,34 +144,58 @@ onMounted(async () => {
           target="_blank"
           rel="noopener noreferrer"
         >GitHub Releases</a>
-      </span>
-    </p>
+      </div>
+    </div>
 
-    <table class="dl-table">
-      <thead>
-        <tr>
-          <th>发行版</th>
-          <th>架构</th>
-          <th>安装包</th>
-          <th>下载</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="pkg in packages" :key="pkg.id">
-          <td class="dl-nowrap">{{ pkg.distro }}</td>
-          <td class="dl-nowrap">{{ pkg.arch }}</td>
-          <td><code>{{ pkg.fileName }}</code></td>
-          <td class="dl-nowrap">
-            <a
-              v-if="pkg.url"
-              :href="pkg.url"
-              target="_blank"
-              rel="noopener noreferrer"
-            >下载<span v-if="pkg.size"> ({{ pkg.size }})</span></a>
-            <span v-else class="dl-pending">待发布</span>
-          </td>
-        </tr>
-      </tbody>
-    </table>
+    <div class="dl-table-wrap">
+      <table class="dl-table">
+        <thead>
+          <tr>
+            <th>发行版</th>
+            <th>架构</th>
+            <th>安装包</th>
+            <th>下载</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="pkg in packages" :key="pkg.id">
+            <td class="dl-nowrap">{{ pkg.distro }}</td>
+            <td class="dl-nowrap">{{ pkg.arch }}</td>
+            <td><code>{{ pkg.fileName }}</code></td>
+            <td class="dl-nowrap">
+              <a
+                v-if="pkg.url"
+                :href="pkg.url"
+                target="_blank"
+                rel="noopener noreferrer"
+              >下载<span v-if="pkg.size"> ({{ pkg.size }})</span></a>
+              <span v-else class="dl-pending">待发布</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <ul class="dl-mobile-list">
+      <li v-for="pkg in packages" :key="pkg.id" class="dl-mobile-item">
+        <div class="dl-mobile-head">
+          <div class="dl-mobile-title">
+            <strong>{{ pkg.distro }}</strong>
+            <span class="dl-mobile-arch">{{ pkg.arch }}</span>
+          </div>
+          <a
+            v-if="pkg.url"
+            class="dl-mobile-action dl-nowrap"
+            :href="pkg.url"
+            target="_blank"
+            rel="noopener noreferrer"
+          >下载<span v-if="pkg.size"> ({{ pkg.size }})</span></a>
+          <span v-else class="dl-pending dl-nowrap">待发布</span>
+        </div>
+        <div class="dl-mobile-file">
+          <code>{{ pkg.fileName }}</code>
+        </div>
+      </li>
+    </ul>
   </div>
 </template>
