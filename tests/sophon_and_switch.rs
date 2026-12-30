@@ -3,15 +3,16 @@ use hoyo_core::api::{
     SophonManifestProto, build_http_client, fetch_manifest_proto, filter_base_manifests_by_voice,
     filter_manifests_by_voice,
 };
-use hoyo_core::downloader::region_switch::switch_region_with_sources;
+use hoyo_core::downloader::region_switch::{compute_switch_plan, switch_region_with_sources};
 use hoyo_core::downloader::sophon_engine::{
-    AssetSource, apply_predownload, predownload_with_sources, sync_assets_streaming,
+    AssetSource, apply_predownload, filter_blacklisted_sources, predownload_with_sources,
+    prune_removed_assets, sync_assets_streaming,
 };
-use hoyo_core::downloader::{DownloadControl, TaskPhase, md5_hex};
+use hoyo_core::downloader::{DownloadBlacklist, DownloadControl, TaskPhase, md5_hex};
 use hoyo_core::{Region, read_merged_active_region};
 use hoyo_games::{GenshinModule, StarRailModule};
 use prost::Message;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
@@ -612,4 +613,203 @@ async fn verify_and_repair_reuses_valid_large_chunk_and_repairs_corrupted_chunk(
     assert_eq!(hit_map.get("chk_large_1").copied().unwrap_or(0), 0);
     assert_eq!(hit_map.get("chk_large_2").copied().unwrap_or(0), 1);
     assert_eq!(std::fs::read(&file_path).unwrap(), expected);
+}
+
+#[test]
+fn download_blacklist_filters_deleted_assets_and_normalizes_paths() {
+    let blacklist = DownloadBlacklist::parse(
+        "\u{feff}{\"fileName\":\"StarRail_Data\\\\Persistent\\\\Audio\\\\old.pck\"}\n\nnot-json\n{\"fileName\":\"./video/old.usm\"}\n",
+    );
+    assert!(!blacklist.is_empty());
+    assert!(blacklist.contains("StarRail_Data/Persistent/Audio/old.pck"));
+    assert!(blacklist.contains("video\\old.usm"));
+
+    let sources = vec![AssetSource {
+        url_prefix: "http://example.com".into(),
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![
+            AssetProperty {
+                asset_name: "StarRail_Data/Persistent/Audio/old.pck".into(),
+                asset_chunks: Vec::new(),
+                asset_type: 0,
+                asset_size: 10,
+                asset_hash_md5: "a".into(),
+            },
+            AssetProperty {
+                asset_name: "StarRail_Data/Persistent/Audio/keep.pck".into(),
+                asset_chunks: Vec::new(),
+                asset_type: 0,
+                asset_size: 20,
+                asset_hash_md5: "b".into(),
+            },
+        ],
+    }];
+    let filtered = filter_blacklisted_sources(&sources, &blacklist);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].assets.len(), 1);
+    assert_eq!(
+        filtered[0].assets[0].asset_name,
+        "StarRail_Data/Persistent/Audio/keep.pck"
+    );
+}
+
+#[tokio::test]
+async fn starrail_switch_repairs_missing_shared_file_and_respects_blacklist() {
+    let mut store = HashMap::new();
+    let common_present = make_asset(
+        "StarRail_Data/common_present.bin",
+        b"common-present",
+        "chk_common_present",
+        &mut store,
+    );
+    let common_missing = make_asset(
+        "StarRail_Data/common_missing.bin",
+        b"common-missing",
+        "chk_common_missing",
+        &mut store,
+    );
+    let old_deleted = make_asset(
+        "StarRail_Data/old_deleted.bin",
+        b"old-deleted",
+        "chk_old_deleted",
+        &mut store,
+    );
+    let cn_bin = make_asset(
+        "StarRail.exe",
+        b"cn-binary",
+        "chk_cn_bin",
+        &mut store,
+    );
+    let gl_bin = make_asset(
+        "StarRail.exe",
+        b"global-binary",
+        "chk_gl_bin",
+        &mut store,
+    );
+
+    let base_url = start_chunk_server(store).await;
+    let client = build_http_client().unwrap();
+    let tmp = tempdir().unwrap();
+    let games_dir = tmp.path().join("games");
+    let game_dir = games_dir.join("StarRail");
+    let state_dir = tmp.path().join("state");
+    let control = Arc::new(DownloadControl::new());
+
+    let cn_src = vec![AssetSource {
+        url_prefix: base_url.clone(),
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![
+            common_present.clone(),
+            common_missing.clone(),
+            old_deleted.clone(),
+            cn_bin,
+        ],
+    }];
+    let gl_src = vec![AssetSource {
+        url_prefix: base_url,
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![common_present, common_missing, old_deleted, gl_bin],
+    }];
+
+    sync_assets_streaming(
+        &client,
+        &game_dir,
+        &state_dir,
+        "starrail",
+        "4.8.0",
+        &cn_src,
+        None,
+        2,
+        &control,
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+
+    // 模拟用户删除了旧资源，并且一个双端相同的公共文件本地缺失。
+    std::fs::remove_file(game_dir.join("StarRail_Data/common_missing.bin")).unwrap();
+    std::fs::remove_file(game_dir.join("StarRail_Data/old_deleted.bin")).unwrap();
+    let blacklist_path = game_dir.join("StarRail_Data/Persistent/DownloadBlacklist.json");
+    std::fs::create_dir_all(blacklist_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &blacklist_path,
+        "{\"fileName\":\"StarRail_Data\\\\old_deleted.bin\"}\n",
+    )
+    .unwrap();
+
+    let spec = StarRailModule::switch_spec();
+    let plan = compute_switch_plan(
+        &spec,
+        Region::Cn,
+        Region::Global,
+        "4.8.0",
+        &games_dir,
+        &game_dir,
+        &cn_src,
+        &gl_src,
+    )
+    .unwrap();
+    assert_eq!(plan.to_download_files, 2);
+    assert!(
+        plan.sample_downloads
+            .iter()
+            .any(|name| name == "StarRail_Data/common_missing.bin")
+    );
+    assert!(
+        !plan
+            .sample_downloads
+            .iter()
+            .any(|name| name == "StarRail_Data/old_deleted.bin")
+    );
+
+    let summary = switch_region_with_sources(
+        &client,
+        &spec,
+        Region::Cn,
+        Region::Global,
+        "4.8.0",
+        &games_dir,
+        &game_dir,
+        &state_dir,
+        &cn_src,
+        &gl_src,
+        2,
+        &control,
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.downloaded_files, 2);
+    assert!(game_dir.join("StarRail_Data/common_present.bin").is_file());
+    assert_eq!(
+        std::fs::read(game_dir.join("StarRail_Data/common_missing.bin")).unwrap(),
+        b"common-missing"
+    );
+    assert!(!game_dir.join("StarRail_Data/old_deleted.bin").exists());
+    assert_eq!(std::fs::read(game_dir.join("StarRail.exe")).unwrap(), b"global-binary");
+}
+
+#[test]
+fn prune_removed_assets_only_deletes_previous_managed_files() {
+    let tmp = tempdir().unwrap();
+    let game_dir = tmp.path().join("game");
+    std::fs::create_dir_all(game_dir.join("data")).unwrap();
+    std::fs::write(game_dir.join("data/obsolete.bin"), b"old").unwrap();
+    std::fs::write(game_dir.join("data/kept.bin"), b"new").unwrap();
+    std::fs::write(game_dir.join("user-file.txt"), b"user").unwrap();
+
+    let previous = vec![
+        "data/obsolete.bin".to_string(),
+        "data/kept.bin".to_string(),
+        "../outside.txt".to_string(),
+    ];
+    let current = HashSet::from(["data/kept.bin".to_string()]);
+    let removed = prune_removed_assets(&game_dir, &previous, &current);
+    assert_eq!(removed, 1);
+    assert!(!game_dir.join("data/obsolete.bin").exists());
+    assert!(game_dir.join("data/kept.bin").is_file());
+    assert!(game_dir.join("user-file.txt").is_file());
 }

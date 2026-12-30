@@ -122,6 +122,8 @@ pub struct HypGameTarget {
     pub default_cps: String,
     pub default_channel: u32,
     pub default_sub_channel: u32,
+    /// 可选：客户端维护的「无需再下载资源」黑名单相对路径（如星铁的 `DownloadBlacklist.json`）。
+    pub download_blacklist_rel_path: Option<String>,
 }
 
 impl HypGameTarget {
@@ -143,7 +145,17 @@ impl HypGameTarget {
             default_cps: cps.into(),
             default_channel: channel,
             default_sub_channel: sub_channel,
+            download_blacklist_rel_path: None,
         }
+    }
+
+    pub fn download_blacklist_path(&self, game_dir: &Path) -> Option<PathBuf> {
+        let rel = self
+            .download_blacklist_rel_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(game_dir.join(rel.replace('\\', "/")))
     }
 }
 

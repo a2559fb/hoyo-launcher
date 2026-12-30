@@ -17,7 +17,7 @@ impl StarRailModule {
     pub const DIR_NAME: &'static str = "StarRail";
 
     pub fn hyp_target(region: Region) -> HypGameTarget {
-        match region {
+        let mut target = match region {
             Region::Global => HypGameTarget::defaults_for_region(
                 "4ziysqXOQ8",
                 "hkrpg_global",
@@ -30,7 +30,10 @@ impl StarRailModule {
                 Region::Cn,
                 "StarRail.exe",
             ),
-        }
+        };
+        target.download_blacklist_rel_path =
+            Some("StarRail_Data/Persistent/DownloadBlacklist.json".into());
+        target
     }
 
     pub fn switch_spec() -> RegionSwitchSpec {

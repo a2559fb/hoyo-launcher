@@ -166,6 +166,60 @@ impl DownloadResumeState {
     }
 }
 
+/// 规范化清单路径，统一使用 `/` 以便进行跨平台比较。
+pub fn normalize_asset_path(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .to_string()
+}
+
+/// 游戏客户端声明的「无需再下载资源」黑名单（`DownloadBlacklist.json`，按 JSON Lines 保存）。
+#[derive(Debug, Clone, Default)]
+pub struct DownloadBlacklist {
+    paths: HashSet<String>,
+}
+
+impl DownloadBlacklist {
+    pub fn load(path: &Path) -> Self {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        Self::parse(&content)
+    }
+
+    pub fn parse(content: &str) -> Self {
+        #[derive(Deserialize)]
+        struct Entry {
+            #[serde(rename = "fileName")]
+            file_name: Option<String>,
+        }
+
+        let mut paths = HashSet::new();
+        for line in content.lines() {
+            let line = line.trim().trim_start_matches('\u{feff}');
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<Entry>(line)
+                && let Some(name) = entry.file_name
+            {
+                paths.insert(normalize_asset_path(&name));
+            }
+        }
+        Self { paths }
+    }
+
+    pub fn contains(&self, asset_name: &str) -> bool {
+        self.paths.contains(&normalize_asset_path(asset_name))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
 /// 规范化 Sophon 清单中的相对路径并阻止路径穿越。
 pub fn sanitize_rel_path(raw: &str) -> Result<PathBuf> {
     let normalized = raw.replace('\\', "/");

@@ -15,8 +15,8 @@ use crate::api::sophon::{
 };
 use crate::api::{BranchDetail, HypClient};
 use crate::downloader::{
-    DownloadControl, DownloadResumeState, TaskPhase, TransferProgress, md5_file_hex, md5_hex,
-    sanitize_rel_path,
+    DownloadBlacklist, DownloadControl, DownloadResumeState, TaskPhase, TransferProgress,
+    md5_file_hex, md5_hex, normalize_asset_path, sanitize_rel_path,
 };
 use crate::error::{CoreError, Result};
 use crate::game::{GameConfigIni, HypGameTarget};
@@ -30,6 +30,100 @@ pub struct AssetSource {
     pub url_suffix: String,
     pub compressed: bool,
     pub assets: Vec<AssetProperty>,
+}
+
+/// 从资产集合中剔除客户端黑名单明确标记为「已删除 / 无需再下载」的资源。
+pub fn filter_blacklisted_sources(
+    sources: &[AssetSource],
+    blacklist: &DownloadBlacklist,
+) -> Vec<AssetSource> {
+    if blacklist.is_empty() {
+        return sources.to_vec();
+    }
+    sources
+        .iter()
+        .filter_map(|source| {
+            let assets: Vec<AssetProperty> = source
+                .assets
+                .iter()
+                .filter(|asset| !blacklist.contains(&asset.asset_name))
+                .cloned()
+                .collect();
+            (!assets.is_empty()).then(|| AssetSource {
+                url_prefix: source.url_prefix.clone(),
+                url_suffix: source.url_suffix.clone(),
+                compressed: source.compressed,
+                assets,
+            })
+        })
+        .collect()
+}
+
+fn source_asset_paths(sources: &[AssetSource]) -> HashSet<String> {
+    sources
+        .iter()
+        .flat_map(|source| source.assets.iter())
+        .filter(|asset| !asset.is_directory())
+        .map(|asset| normalize_asset_path(&asset.asset_name))
+        .collect()
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ManagedAssetsState {
+    #[serde(default)]
+    assets: Vec<String>,
+}
+
+fn managed_assets_state_path(state_dir: &Path, state_key: &str) -> PathBuf {
+    state_dir.join(format!("{state_key}.assets.json"))
+}
+
+fn load_managed_assets(state_dir: &Path, state_key: &str) -> Vec<String> {
+    let path = managed_assets_state_path(state_dir, state_key);
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<ManagedAssetsState>(&content)
+        .map(|state| state.assets)
+        .unwrap_or_default()
+}
+
+fn save_managed_assets(state_dir: &Path, state_key: &str, assets: &HashSet<String>) -> Result<()> {
+    std::fs::create_dir_all(state_dir).map_err(|e| CoreError::io_path(state_dir, e))?;
+    let path = managed_assets_state_path(state_dir, state_key);
+    let tmp = state_dir.join(format!("{state_key}.assets.json.tmp"));
+    let mut sorted: Vec<&String> = assets.iter().collect();
+    sorted.sort();
+    let state = ManagedAssetsState {
+        assets: sorted.into_iter().cloned().collect(),
+    };
+    let json = serde_json::to_string(&state)?;
+    std::fs::write(&tmp, json).map_err(|e| CoreError::io_path(&tmp, e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| CoreError::io_path(&path, e))?;
+    Ok(())
+}
+
+/// 只删除上一个清单由启动器管理、但新清单已不再包含的文件。
+pub fn prune_removed_assets(
+    game_dir: &Path,
+    previous_assets: &[String],
+    current_assets: &HashSet<String>,
+) -> usize {
+    let mut removed = 0usize;
+    for asset in previous_assets {
+        let normalized = normalize_asset_path(asset);
+        if current_assets.contains(&normalized) {
+            continue;
+        }
+        let Ok(rel) = sanitize_rel_path(&normalized) else {
+            continue;
+        };
+        let path = game_dir.join(rel);
+        if path.is_file() && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +196,13 @@ where
         .ok_or_else(|| CoreError::RemoteNotFound(format!("{} 缺少 main 分支", target.biz)))?;
 
     let sources = fetch_sources_for_branch(client, target.region, &main, voice_langs, control).await?;
+    let blacklist = target
+        .download_blacklist_path(game_dir)
+        .map(|path| DownloadBlacklist::load(&path))
+        .unwrap_or_default();
+    let sources = filter_blacklisted_sources(&sources, &blacklist);
+    let previous_assets = load_managed_assets(state_dir, &target.biz);
+    let current_assets = source_asset_paths(&sources);
     let tag = main.tag.clone();
 
     sync_assets_streaming(
@@ -117,6 +218,14 @@ where
         &mut on_progress,
     )
     .await?;
+
+    let removed = prune_removed_assets(game_dir, &previous_assets, &current_assets);
+    if removed > 0 {
+        tracing::info!("已清理 {removed} 个旧版本遗留资源文件");
+    }
+    if let Err(err) = save_managed_assets(state_dir, &target.biz, &current_assets) {
+        tracing::warn!("保存受管资源清单失败: {err}");
+    }
 
     GameConfigIni::update_for_hyp_target(game_dir, target, &tag)?;
     DownloadResumeState::clear(state_dir, &target.biz);
@@ -231,6 +340,12 @@ where
             fetch_sources_for_branch(client, target.region, &pre, voice_langs, control).await?;
         (pre_sources, None)
     };
+
+    let blacklist = target
+        .download_blacklist_path(game_dir)
+        .map(|path| DownloadBlacklist::load(&path))
+        .unwrap_or_default();
+    let sources = filter_blacklisted_sources(&sources, &blacklist);
 
     predownload_with_baseline(
         client,

@@ -11,7 +11,8 @@ use crate::api::sophon::{
 };
 use crate::downloader::sophon_engine::{AssetSource, sync_selected_assets};
 use crate::downloader::{
-    DownloadControl, TaskPhase, TransferProgress, md5_file_hex, sanitize_rel_path,
+    DownloadBlacklist, DownloadControl, TaskPhase, TransferProgress, md5_file_hex,
+    sanitize_rel_path,
 };
 use crate::error::{CoreError, Result};
 use crate::game::{
@@ -223,6 +224,17 @@ pub async fn plan_region_switch(
     )
 }
 
+fn load_switch_blacklist(
+    spec: &RegionSwitchSpec,
+    region: Region,
+    game_dir: &Path,
+) -> DownloadBlacklist {
+    spec.target_for(region)
+        .download_blacklist_path(game_dir)
+        .map(|path| DownloadBlacklist::load(&path))
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_switch_plan(
     spec: &RegionSwitchSpec,
@@ -234,8 +246,9 @@ pub fn compute_switch_plan(
     from_sources: &[AssetSource],
     to_sources: &[AssetSource],
 ) -> Result<SwitchPlan> {
-    let from_map = index_assets(spec, from, from_sources);
-    let to_map = index_assets(spec, to, to_sources);
+    let blacklist = load_switch_blacklist(spec, to, game_dir);
+    let from_map = index_assets(spec, from, from_sources, &blacklist);
+    let to_map = index_assets(spec, to, to_sources, &blacklist);
     let cache_to = region_cache_root(games_dir, &spec.dir_name).join(to.slug());
 
     let mut shared_files = 0usize;
@@ -266,17 +279,19 @@ pub fn compute_switch_plan(
             f.asset_hash_md5
                 .eq_ignore_ascii_case(&to_asset.asset_hash_md5)
         });
-        if matches_source {
+        let rel = sanitize_rel_path(&to_asset.asset_name)?;
+        let dst = game_dir.join(&rel);
+        let local_ok = if matches_source {
+            dst.is_file() && file_size_ok(&dst, to_asset)
+        } else {
+            dst.is_file() && hash_ok(&dst, to_asset)
+        };
+        if local_ok {
             continue;
         }
-        let rel = sanitize_rel_path(&to_asset.asset_name)?;
         let cached = cache_to.join(&rel);
         if cached.is_file() && hash_ok(&cached, to_asset) {
             restored_from_cache += 1;
-            continue;
-        }
-        let dst = game_dir.join(&rel);
-        if dst.is_file() && hash_ok(&dst, to_asset) {
             continue;
         }
         to_download_files += 1;
@@ -395,8 +410,9 @@ pub async fn switch_region_with_sources<F>(
 where
     F: FnMut(TransferProgress) + Send,
 {
-    let from_map = index_assets(spec, from, from_sources);
-    let to_map = index_assets(spec, to, to_sources);
+    let blacklist = load_switch_blacklist(spec, to, game_dir);
+    let from_map = index_assets(spec, from, from_sources, &blacklist);
+    let to_map = index_assets(spec, to, to_sources, &blacklist);
 
     let cache_from = region_cache_root(games_dir, &spec.dir_name).join(from.slug());
     let cache_to = region_cache_root(games_dir, &spec.dir_name).join(to.slug());
@@ -464,19 +480,10 @@ where
         }
     }
 
-    // 3. 对目标区缺失或哈希不同的文件，优先从 `.region_cache/<to>/` 移回，其余通过 Sophon 补下。
-    let diff_targets: Vec<&AssetProperty> = to_map
-        .iter()
-        .filter(|(lkey, to_asset)| {
-            !from_map.get(*lkey).is_some_and(|f| {
-                f.asset_hash_md5
-                    .eq_ignore_ascii_case(&to_asset.asset_hash_md5)
-            })
-        })
-        .map(|(_, a)| *a)
-        .collect();
-    let diff_total = diff_targets.len() as u64;
-    let mut diff_checked = 0u64;
+    // 3. 对所有目标资源检查本地完整性：双端相同文件也需确认存在且尺寸正确，
+    // 缺失时优先从 `.region_cache/<to>/` 恢复，其余通过 Sophon 补下。
+    let target_total = to_map.len() as u64;
+    let mut target_checked = 0u64;
     let mut last_report = Instant::now();
     on_progress(TransferProgress {
         phase: TaskPhase::SwitchingRegion,
@@ -484,33 +491,40 @@ where
         downloaded_bytes: 0,
         total_bytes: 0,
         completed_items: 0,
-        total_items: diff_total,
+        total_items: target_total,
         speed_bps: 0.0,
     });
 
     let mut missing_to_download = HashSet::new();
-    for to_asset in diff_targets {
+    for (lkey, to_asset) in &to_map {
         control.wait_if_paused_or_cancelled().await?;
-        diff_checked += 1;
+        target_checked += 1;
 
+        let matches_source = from_map.get(lkey).is_some_and(|f| {
+            f.asset_hash_md5
+                .eq_ignore_ascii_case(&to_asset.asset_hash_md5)
+        });
         let rel = sanitize_rel_path(&to_asset.asset_name)?;
         let dst = game_dir.join(&rel);
-        let cached = cache_to.join(&rel);
-        if cached.is_file() && hash_ok_async(cached.clone(), to_asset.clone()).await {
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| CoreError::io_path(parent, e))?;
+        let shared_present = matches_source && dst.is_file() && file_size_ok(&dst, to_asset);
+        if !shared_present {
+            let cached = cache_to.join(&rel);
+            if cached.is_file() && hash_ok_async(cached.clone(), (*to_asset).clone()).await {
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| CoreError::io_path(parent, e))?;
+                }
+                if let Err(err) = move_file(&cached, &dst) {
+                    rollback_moves(&restored_moves, &renamed_data, &stashed_moves);
+                    return Err(err);
+                }
+                restored_moves.push((cached, dst));
+            } else if !(dst.is_file() && hash_ok_async(dst.clone(), (*to_asset).clone()).await) {
+                missing_to_download.insert(to_asset.asset_name.clone());
             }
-            if let Err(err) = move_file(&cached, &dst) {
-                rollback_moves(&restored_moves, &renamed_data, &stashed_moves);
-                return Err(err);
-            }
-            restored_moves.push((cached, dst));
-        } else if !(dst.is_file() && hash_ok_async(dst.clone(), to_asset.clone()).await) {
-            missing_to_download.insert(to_asset.asset_name.clone());
         }
 
-        if diff_checked % 10 == 0
-            || diff_checked == diff_total
+        if target_checked % 10 == 0
+            || target_checked == target_total
             || last_report.elapsed() >= Duration::from_millis(150)
         {
             last_report = Instant::now();
@@ -519,8 +533,8 @@ where
                 message: "正在比对双端差异与本地缓存".into(),
                 downloaded_bytes: 0,
                 total_bytes: 0,
-                completed_items: diff_checked,
-                total_items: diff_total,
+                completed_items: target_checked,
+                total_items: target_total,
                 speed_bps: 0.0,
             });
         }
@@ -598,17 +612,24 @@ fn index_assets<'a>(
     spec: &RegionSwitchSpec,
     region: Region,
     sources: &'a [AssetSource],
+    blacklist: &DownloadBlacklist,
 ) -> HashMap<String, &'a AssetProperty> {
     let mut map = HashMap::new();
     for src in sources {
         for asset in &src.assets {
-            if asset.is_directory() {
+            if asset.is_directory() || blacklist.contains(&asset.asset_name) {
                 continue;
             }
             map.insert(logical_key(spec, region, &asset.asset_name), asset);
         }
     }
     map
+}
+
+fn file_size_ok(path: &Path, asset: &AssetProperty) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.len() == asset.asset_size.max(0) as u64)
+        .unwrap_or(false)
 }
 
 fn hash_ok(path: &Path, asset: &AssetProperty) -> bool {
