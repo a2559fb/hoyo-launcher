@@ -62,7 +62,7 @@ cargo test --workspace
 ./scripts/package.sh --skip-build deb rpm arch
 ```
 
-- **Arch Linux**：`sudo pacman -U dist/hoyo-launcher_*.pkg.tar.zst`（也提供原生 [PKGBUILD](packaging/arch/PKGBUILD)，可在 `packaging/arch/` 下执行 `makepkg -si`）
+- **Arch Linux**：`sudo pacman -U dist/hoyo-launcher-*.pkg.tar.zst`（也提供原生 [PKGBUILD](packaging/arch/PKGBUILD)，可在 `packaging/arch/` 下执行 `makepkg -si`）
 - **Debian / Ubuntu**：`sudo apt install ./dist/hoyo-launcher_*.deb`
 - **Fedora / RHEL**：`sudo dnf install ./dist/hoyo-launcher-*.rpm`
 
@@ -75,3 +75,4 @@ cargo test --workspace
 - [架构设计与两项合并评估](docs/architecture.md)
 - [游戏模块体系与自定义/插件扩展指南](docs/game-modules.md)
 - [日常使用指南](docs/usage.md)
+- [更新日志](CHANGELOG.md)
