@@ -34,6 +34,27 @@ pub fn filename_from_url(url: &str) -> &str {
         .unwrap_or("archive.bin")
 }
 
+/// 校验归档文件名，禁止空名称、`.`、`..` 与路径分隔符以防路径穿越。
+pub fn sanitize_archive_filename(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(CoreError::Other(format!("归档文件名无效: {raw}")));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(name)), None) => {
+            Ok(name.to_string_lossy().into_owned())
+        }
+        _ => Err(CoreError::Other(format!("归档文件名无效: {raw}"))),
+    }
+}
+
 /// 通用分卷/独立归档下载并调用 `7z` 解压引擎。
 pub async fn download_and_extract_archives<F>(
     client: &reqwest::Client,
@@ -50,6 +71,10 @@ where
         return Err(CoreError::RemoteNotFound("未提供任何可下载归档文件".into()));
     }
 
+    let seven_zip = which::which("7z")
+        .or_else(|_| which::which("7zz"))
+        .map_err(|_| CoreError::ExtractFailed("未找到 7z / 7zz 命令".into()))?;
+
     std::fs::create_dir_all(game_dir).map_err(|e| CoreError::io_path(game_dir, e))?;
     let total_bytes: u64 = files.iter().map(|f| f.size).sum();
     let mut downloaded_total = 0u64;
@@ -57,17 +82,19 @@ where
     let started = Instant::now();
 
     for (idx, pkg) in files.iter().enumerate() {
-        let filename = pkg
+        let raw_name = pkg
             .filename
             .as_deref()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| filename_from_url(&pkg.url));
+        let filename = sanitize_archive_filename(raw_name)?;
         let dest = game_dir.join(filename);
         download_with_resume(
             client,
             &pkg.url,
             &dest,
             &pkg.md5,
+            pkg.size,
             downloaded_total,
             total_bytes,
             idx as u64,
@@ -90,10 +117,6 @@ where
         total_items: local_paths.len() as u64,
         speed_bps: 0.0,
     });
-
-    let seven_zip = which::which("7z")
-        .or_else(|_| which::which("7zz"))
-        .map_err(|_| CoreError::ExtractFailed("未找到 7z / 7zz 命令".into()))?;
 
     // 分卷压缩只解压首卷（如 .001）；独立包逐个解压。
     for path in &local_paths {
@@ -175,6 +198,7 @@ async fn download_with_resume<F>(
     url: &str,
     dest: &Path,
     expected_md5: &str,
+    expected_size: u64,
     base_bytes: u64,
     total_bytes: u64,
     completed_items: u64,
@@ -186,7 +210,7 @@ async fn download_with_resume<F>(
 where
     F: FnMut(TransferProgress) + Send,
 {
-    let existing = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    let mut existing = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
     if existing > 0 && !expected_md5.is_empty() {
         let path_clone = dest.to_path_buf();
         let md5 = tokio::task::spawn_blocking(move || md5_file_hex(&path_clone))
@@ -196,12 +220,19 @@ where
             return Ok(());
         }
     }
+    if expected_size > 0 && existing >= expected_size {
+        existing = 0;
+    }
 
     let mut req = client.get(url);
     if existing > 0 {
         req = req.header("Range", format!("bytes={existing}-"));
     }
-    let resp = req.send().await?;
+    let mut resp = req.send().await?;
+    if existing > 0 && resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        existing = 0;
+        resp = client.get(url).send().await?;
+    }
     if !resp.status().is_success() {
         return Err(CoreError::Api {
             code: resp.status().as_u16() as i64,
@@ -209,7 +240,7 @@ where
         });
     }
 
-    let append = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let append = existing > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -243,6 +274,7 @@ where
     file.flush()
         .await
         .map_err(|e| CoreError::io_path(dest, e))?;
+    drop(file);
 
     if !expected_md5.is_empty() {
         let path_clone = dest.to_path_buf();
@@ -250,6 +282,7 @@ where
             .await
             .map_err(|e| CoreError::Other(e.to_string()))??;
         if !actual.eq_ignore_ascii_case(expected_md5) {
+            let _ = std::fs::remove_file(dest);
             return Err(CoreError::ChecksumMismatch {
                 item: dest
                     .file_name()

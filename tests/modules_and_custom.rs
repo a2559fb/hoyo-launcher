@@ -434,3 +434,30 @@ fn builtin_templates_and_example_files_validate_and_load() {
     }
     assert!(example_count >= 5, "examples/games.d 至少应包含 5 个模板");
 }
+
+#[test]
+fn custom_module_supports_region_aliases_and_case_insensitive_keys() {
+    let toml_text = r#"
+key = "alias_game"
+display_name = "区服别名测试"
+
+[regions.CN]
+exe_name = "GameCN.exe"
+
+[regions.os]
+exe_name = "GameGlobal.exe"
+"#;
+    let cfg: CustomGameConfig = toml::from_str(toml_text).unwrap();
+    validate_custom_config(&cfg, "alias.toml").unwrap();
+    let module = hoyo_core::CustomGameModule::new(cfg, None);
+    let desc = module.descriptor();
+    assert_eq!(desc.regions, vec![Region::Cn, Region::Global]);
+    assert_eq!(
+        module.exe_rel_path(Region::Cn),
+        std::path::PathBuf::from("GameCN.exe")
+    );
+    assert_eq!(
+        module.exe_rel_path(Region::Global),
+        std::path::PathBuf::from("GameGlobal.exe")
+    );
+}

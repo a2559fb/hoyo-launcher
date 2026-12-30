@@ -8,14 +8,15 @@ priority: optional
 maintainer: HoYo Launcher Maintainers <maintainers@example.invalid>
 description: |
   Native Linux launcher for miHoYo games powered by dwproton and umu-launcher.
-  Supports Genshin Impact, Honkai: Star Rail, Zenless Zone Zero, and Honkai Impact 3rd
-  (CN & Global), streaming Sophon downloads, pre-downloads, merged region switching,
-  DX12 launch for ZZZ, automatic discrete GPU offload, and GameMode.
+  Features a 4-tier modular architecture: first-party Genshin Impact, Honkai: Star Rail,
+  and Zenless Zone Zero; HYP auto-discovery; Arknights: Endfield; and custom TOML/plugin
+  support. Includes Sophon streaming downloads, pre-downloads, merged region switching,
+  ZZZ DX12, Genshin FPS unlock, discrete GPU offload, and GameMode.
 homepage: https://github.com/a2559fb/hoyo-launcher
 license: GPL-3.0-or-later
 
 contents:
-  - src: dist/stage/hoyo-launcher
+  - src: ${BIN_PATH}
     dst: /usr/bin/hoyo-launcher
     file_info:
       mode: 0755
@@ -37,6 +38,14 @@ contents:
       mode: 0644
   - src: docs/usage.md
     dst: /usr/share/doc/hoyo-launcher/usage.md
+    file_info:
+      mode: 0644
+  - src: docs/game-modules.md
+    dst: /usr/share/doc/hoyo-launcher/game-modules.md
+    file_info:
+      mode: 0644
+  - src: CHANGELOG.md
+    dst: /usr/share/doc/hoyo-launcher/CHANGELOG.md
     file_info:
       mode: 0644
   - src: LICENSE

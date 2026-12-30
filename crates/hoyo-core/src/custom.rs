@@ -172,7 +172,12 @@ impl CustomGameModule {
     }
 
     fn region_cfg(&self, region: Region) -> Option<CustomRegionConfig> {
-        if let Some(rc) = self.config.regions.get(region.slug()) {
+        if let Some((_, rc)) = self
+            .config
+            .regions
+            .iter()
+            .find(|(k, _)| Region::from_slug(k) == Some(region))
+        {
             return Some(rc.clone());
         }
         if let Some(exe) = &self.config.exe_name {
@@ -193,7 +198,12 @@ impl CustomGameModule {
         }
         let mut out = Vec::new();
         for candidate in [Region::Cn, Region::Global, Region::Default] {
-            if self.config.regions.contains_key(candidate.slug()) {
+            if self
+                .config
+                .regions
+                .keys()
+                .any(|k| Region::from_slug(k) == Some(candidate))
+            {
                 out.push(candidate);
             }
         }

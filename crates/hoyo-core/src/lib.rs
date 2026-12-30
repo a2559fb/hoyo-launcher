@@ -56,5 +56,5 @@ pub use proton::{
 pub use runner::{
     LaunchHook, LaunchRequest, LaunchSpec, RunningGame, RunningTool, WinecfgRequest,
     build_launch_spec, build_winecfg_spec, detect_gamemoderun, detect_umu_run,
-    format_command_preview, spawn_game, spawn_winecfg,
+    format_command_preview, format_extra_env, parse_extra_env, spawn_game, spawn_winecfg,
 };

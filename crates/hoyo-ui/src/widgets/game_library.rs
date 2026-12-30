@@ -290,6 +290,7 @@ fn build_game_library_page(
                         });
                     }
                     add_row.add_suffix(&add_btn);
+                    add_row.set_activatable_widget(Some(&add_btn));
                     group.add(&add_row);
 
                     let dirs_row = adw::ActionRow::builder()
@@ -597,6 +598,16 @@ pub fn show_add_custom_game_dialog(
             };
 
             let cfg_dir = state.borrow().paths.games_config_dir.clone();
+            let conflicts_builtin = state.borrow().registry.get(&GameKey::new(&key)).is_some_and(|m| {
+                matches!(
+                    m.descriptor().tier,
+                    GameTier::FirstPartyAdapted | GameTier::ThirdPartyAdapted
+                )
+            });
+            if conflicts_builtin {
+                (cb.on_toast)("标识 key 与内置适配游戏冲突，请更换其他名称".into());
+                return;
+            }
             if let Err(e) = save_custom_game_toml_with_comment(&cfg_dir, &cfg, comment) {
                 (cb.on_toast)(format!("保存失败：{e}"));
                 return;
@@ -609,8 +620,17 @@ pub fn show_add_custom_game_dialog(
                 let mut app_cfg = st.config.clone();
                 app_cfg.set_game_visible(&st.registry, &gk, true);
                 if let Some(custom_dir) = dir_holder.borrow().clone() {
-                    let id = hoyo_core::GameId::new(gk.clone(), hoyo_core::Region::Default);
-                    app_cfg.set_custom_game_dir(&id, custom_dir);
+                    if let Some(module) = st.registry.get(&gk) {
+                        let desc = module.descriptor();
+                        app_cfg.set_custom_game_dir_for_desc(
+                            &desc,
+                            desc.default_region(),
+                            custom_dir,
+                        );
+                    } else {
+                        let id = hoyo_core::GameId::new(gk.clone(), hoyo_core::Region::Default);
+                        app_cfg.set_custom_game_dir(&id, custom_dir);
+                    }
                 }
                 st.config = app_cfg;
                 st.selected_game = Some(gk);

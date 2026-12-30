@@ -38,7 +38,11 @@ fn main() {
             eprintln!("用法: hoyo-launcher --dry-run-switch <genshin|starrail|zzz> <cn|global>");
             std::process::exit(2);
         };
-        let Some(to) = args.get(pos + 2).and_then(|s| Region::from_slug(s)) else {
+        let Some(to) = args
+            .get(pos + 2)
+            .and_then(|s| Region::from_slug(s))
+            .filter(|r| matches!(r, Region::Cn | Region::Global))
+        else {
             eprintln!("用法: hoyo-launcher --dry-run-switch <genshin|starrail|zzz> <cn|global>");
             std::process::exit(2);
         };
@@ -50,7 +54,11 @@ fn main() {
             eprintln!("用法: hoyo-launcher --switch-region <genshin|starrail|zzz> <cn|global>");
             std::process::exit(2);
         };
-        let Some(to) = args.get(pos + 2).and_then(|s| Region::from_slug(s)) else {
+        let Some(to) = args
+            .get(pos + 2)
+            .and_then(|s| Region::from_slug(s))
+            .filter(|r| matches!(r, Region::Cn | Region::Global))
+        else {
             eprintln!("用法: hoyo-launcher --switch-region <genshin|starrail|zzz> <cn|global>");
             std::process::exit(2);
         };

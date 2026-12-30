@@ -441,6 +441,17 @@ where
     let mut stashed_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut restored_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut renamed_data: Option<(PathBuf, PathBuf)> = None;
+    let mut ini_overwritten = false;
+
+    let rollback = |restored: &[(PathBuf, PathBuf)],
+                    renamed: &Option<(PathBuf, PathBuf)>,
+                    stashed: &[(PathBuf, PathBuf)],
+                    ini_dirty: bool| {
+        if ini_dirty && saved_from_ini.is_file() {
+            let _ = std::fs::copy(&saved_from_ini, &ini_path);
+        }
+        rollback_moves(restored, renamed, stashed);
+    };
 
     // 1. 将当前区独有或 MD5 不同的文件移出游戏目录到同级 `.region_cache/<from>/`。
     for (lkey, from_asset) in &from_map {
@@ -451,15 +462,24 @@ where
         if matches_target {
             continue;
         }
-        let rel = sanitize_rel_path(&from_asset.asset_name)?;
+        let rel = match sanitize_rel_path(&from_asset.asset_name) {
+            Ok(r) => r,
+            Err(err) => {
+                rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
+                return Err(err);
+            }
+        };
         let src = game_dir.join(&rel);
         if src.is_file() {
             let dst = cache_from.join(&rel);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| CoreError::io_path(parent, e))?;
+            if let Some(parent) = dst.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
+                return Err(CoreError::io_path(parent, err));
             }
             if let Err(err) = move_file(&src, &dst) {
-                rollback_moves(&restored_moves, &renamed_data, &stashed_moves);
+                rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
                 return Err(err);
             }
             stashed_moves.push((src, dst));
@@ -473,7 +493,7 @@ where
         let to_data = game_dir.join(to_name);
         if from_data.is_dir() && !to_data.exists() {
             if let Err(err) = std::fs::rename(&from_data, &to_data) {
-                rollback_moves(&restored_moves, &renamed_data, &stashed_moves);
+                rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
                 return Err(CoreError::io_path(&to_data, err));
             }
             renamed_data = Some((from_data, to_data));
@@ -497,24 +517,36 @@ where
 
     let mut missing_to_download = HashSet::new();
     for (lkey, to_asset) in &to_map {
-        control.wait_if_paused_or_cancelled().await?;
+        if let Err(err) = control.wait_if_paused_or_cancelled().await {
+            rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
+            return Err(err);
+        }
         target_checked += 1;
 
         let matches_source = from_map.get(lkey).is_some_and(|f| {
             f.asset_hash_md5
                 .eq_ignore_ascii_case(&to_asset.asset_hash_md5)
         });
-        let rel = sanitize_rel_path(&to_asset.asset_name)?;
+        let rel = match sanitize_rel_path(&to_asset.asset_name) {
+            Ok(r) => r,
+            Err(err) => {
+                rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
+                return Err(err);
+            }
+        };
         let dst = game_dir.join(&rel);
         let shared_present = matches_source && dst.is_file() && file_size_ok(&dst, to_asset);
         if !shared_present {
             let cached = cache_to.join(&rel);
             if cached.is_file() && hash_ok_async(cached.clone(), (*to_asset).clone()).await {
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| CoreError::io_path(parent, e))?;
+                if let Some(parent) = dst.parent()
+                    && let Err(err) = std::fs::create_dir_all(parent)
+                {
+                    rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
+                    return Err(CoreError::io_path(parent, err));
                 }
                 if let Err(err) = move_file(&cached, &dst) {
-                    rollback_moves(&restored_moves, &renamed_data, &stashed_moves);
+                    rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
                     return Err(err);
                 }
                 restored_moves.push((cached, dst));
@@ -558,18 +590,42 @@ where
         )
         .await
     {
-        rollback_moves(&restored_moves, &renamed_data, &stashed_moves);
+        rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
         return Err(err);
     }
 
-    // 4. 恢复目标区备份的 config.ini；若首次切到目标区则生成默认 config.ini。
+    // 4. 恢复目标区备份的 config.ini（并刷新 game_version 以防版本回退）；若首次切到目标区则生成默认 config.ini。
     let saved_to_ini = cache_to.join("config.ini");
-    if saved_to_ini.is_file() {
-        std::fs::copy(&saved_to_ini, &ini_path).map_err(|e| CoreError::io_path(&ini_path, e))?;
+    let ini_res = if saved_to_ini.is_file() {
+        std::fs::read_to_string(&saved_to_ini)
+            .map_err(|e| CoreError::io_path(&saved_to_ini, e))
+            .and_then(|content| {
+                let mut ini = GameConfigIni::parse(&content);
+                ini.game_version = Some(version.to_string());
+                if ini.channel.is_none() {
+                    ini.channel = Some(to_target.default_channel.to_string());
+                }
+                if ini.cps.is_none() {
+                    ini.cps = Some(to_target.default_cps.clone());
+                }
+                if ini.sub_channel.is_none() {
+                    ini.sub_channel = Some(to_target.default_sub_channel.to_string());
+                }
+                ini.write(game_dir)
+            })
     } else {
-        GameConfigIni::update_for_hyp_target(game_dir, to_target, version)?;
+        GameConfigIni::update_for_hyp_target(game_dir, to_target, version)
+    };
+    if let Err(err) = ini_res {
+        rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
+        return Err(err);
     }
-    write_merged_active_region(games_dir, &spec.dir_name, to)?;
+    ini_overwritten = true;
+
+    if let Err(err) = write_merged_active_region(games_dir, &spec.dir_name, to) {
+        rollback(&restored_moves, &renamed_data, &stashed_moves, ini_overwritten);
+        return Err(err);
+    }
 
     on_progress(TransferProgress {
         phase: TaskPhase::Completed,

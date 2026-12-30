@@ -229,6 +229,13 @@ where
 
     GameConfigIni::update_for_hyp_target(game_dir, target, &tag)?;
     DownloadResumeState::clear(state_dir, &target.biz);
+    if let Some(meta) = read_predownload_meta(game_dir)
+        && meta.tag == tag
+    {
+        let root = predownload_root(game_dir);
+        let _ = std::fs::remove_dir_all(root.join(&meta.tag));
+        let _ = std::fs::remove_dir(&root);
+    }
 
     on_progress(TransferProgress {
         phase: TaskPhase::Completed,
@@ -678,6 +685,14 @@ where
         });
     }
 
+    let blacklist = target
+        .download_blacklist_path(game_dir)
+        .map(|path| DownloadBlacklist::load(&path))
+        .unwrap_or_default();
+    let sources = filter_blacklisted_sources(&sources, &blacklist);
+    let previous_assets = load_managed_assets(state_dir, &target.biz);
+    let current_assets = source_asset_paths(&sources);
+
     sync_assets_streaming(
         client,
         game_dir,
@@ -692,9 +707,18 @@ where
     )
     .await?;
 
+    let removed = prune_removed_assets(game_dir, &previous_assets, &current_assets);
+    if removed > 0 {
+        tracing::info!("应用预下载后已清理 {removed} 个旧版本遗留资源文件");
+    }
+    if let Err(err) = save_managed_assets(state_dir, &target.biz, &current_assets) {
+        tracing::warn!("保存受管资源清单失败: {err}");
+    }
+
     GameConfigIni::update_for_hyp_target(game_dir, target, &meta.tag)?;
     DownloadResumeState::clear(state_dir, &target.biz);
     let _ = std::fs::remove_dir_all(&stage_dir);
+    let _ = std::fs::remove_dir(predownload_root(game_dir));
 
     on_progress(TransferProgress {
         phase: TaskPhase::Completed,

@@ -202,7 +202,15 @@ impl AppConfig {
     pub fn resolve_game_dir(&self, desc: &GameDescriptor, region: Region) -> PathBuf {
         let gs = self.game_settings_for_desc(desc);
         let merged = matches!(self.effective_storage_mode(desc), StorageMode::Merged);
-        let custom = gs.custom_dirs.get(&region).map(PathBuf::as_path);
+        let custom = if merged && desc.capabilities.supports_region_switch {
+            gs.custom_dirs
+                .get(&region)
+                .or_else(|| gs.custom_dirs.get(&region.other()))
+                .or_else(|| gs.custom_dirs.values().next())
+                .map(PathBuf::as_path)
+        } else {
+            gs.custom_dirs.get(&region).map(PathBuf::as_path)
+        };
         resolve_game_dir(
             &self.games_dir,
             &desc.dir_name,
@@ -211,6 +219,43 @@ impl AppConfig {
             merged,
             custom,
         )
+    }
+
+    pub fn has_custom_game_dir(&self, desc: &GameDescriptor, region: Region) -> bool {
+        let gs = self.game_settings_for_desc(desc);
+        if desc.capabilities.supports_region_switch
+            && matches!(self.effective_storage_mode(desc), StorageMode::Merged)
+        {
+            !gs.custom_dirs.is_empty()
+        } else {
+            gs.custom_dirs.contains_key(&region)
+        }
+    }
+
+    pub fn set_custom_game_dir_for_desc(
+        &mut self,
+        desc: &GameDescriptor,
+        region: Region,
+        dir: PathBuf,
+    ) {
+        let merged = desc.capabilities.supports_region_switch
+            && matches!(self.effective_storage_mode(desc), StorageMode::Merged);
+        let gs = self.game_settings_mut(&desc.key);
+        if merged {
+            gs.custom_dirs.clear();
+        }
+        gs.custom_dirs.insert(region, dir);
+    }
+
+    pub fn clear_custom_game_dir_for_desc(&mut self, desc: &GameDescriptor, region: Region) {
+        let merged = desc.capabilities.supports_region_switch
+            && matches!(self.effective_storage_mode(desc), StorageMode::Merged);
+        let gs = self.game_settings_mut(&desc.key);
+        if merged {
+            gs.custom_dirs.clear();
+        } else {
+            gs.custom_dirs.remove(&region);
+        }
     }
 
     pub fn resolve_prefix_dir(&self, desc: &GameDescriptor) -> PathBuf {

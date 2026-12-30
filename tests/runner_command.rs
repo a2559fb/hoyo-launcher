@@ -3,8 +3,9 @@ use hoyo_core::{
     AppConfig, CoreError, FPS_UNLOCK_BINARY_NAME, FpsUnlockerHook, GameKey, GameModule,
     GameOptionKind, GpuInfo, GpuVendor, HypAutoGameModule, HypDiscoveredGame, HypDiscoveredRegion,
     LaunchRequest, LauncherPaths, PrefixMode, Region, WinecfgRequest, build_launch_spec,
-    build_winecfg_spec, download_latest_fps_unlocker_from, managed_fps_unlocker_dir,
-    read_fps_unlocker_metadata, resolve_fps_unlocker, shlex_quote, spawn_winecfg,
+    build_winecfg_spec, download_latest_fps_unlocker_from, format_extra_env,
+    managed_fps_unlocker_dir, parse_extra_env, read_fps_unlocker_metadata, resolve_fps_unlocker,
+    shlex_quote, spawn_winecfg,
 };
 use hoyo_games::adapted::genshin::{
     OPT_FPS_UNLOCK, OPT_FPS_UNLOCK_CUSTOM_PATH, OPT_FPS_UNLOCK_INTERVAL_MS, OPT_FPS_UNLOCK_TARGET,
@@ -705,4 +706,20 @@ async fn fps_unlocker_download_api_redirect_fallback_and_corrupt_protection() {
     assert!(download_latest_fps_unlocker_from(&client, &bad_base, &managed).await.is_err());
     let still_valid = resolve_fps_unlocker(&managed, None).unwrap().unwrap();
     assert_eq!(still_valid.version.as_deref(), Some("v1.2.5"));
+}
+
+#[test]
+fn parse_and_format_extra_env_preserves_quoted_spaces() {
+    let input = r#"DXVK_HUD=fps PROTON_REMOTE_DEBUG_CMD="/opt/my tools/fpsunlock.exe 144 5000" EMPTY="#;
+    let parsed = parse_extra_env(input);
+    assert_eq!(parsed.get("DXVK_HUD").map(String::as_str), Some("fps"));
+    assert_eq!(
+        parsed.get("PROTON_REMOTE_DEBUG_CMD").map(String::as_str),
+        Some("/opt/my tools/fpsunlock.exe 144 5000")
+    );
+    assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
+
+    let formatted = format_extra_env(&parsed);
+    let reparsed = parse_extra_env(&formatted);
+    assert_eq!(reparsed, parsed);
 }

@@ -2,7 +2,7 @@ use adw::prelude::*;
 use gtk4 as gtk;
 use libadwaita as adw;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,7 +29,6 @@ pub fn show_game_settings_dialog(
 
     let page = adw::PreferencesPage::new();
 
-    let region = state.borrow().current_region_for(&desc);
     let gs = state.borrow().config.game_settings_for_desc(&desc);
 
     let has_dual_region =
@@ -84,7 +83,6 @@ pub fn show_game_settings_dialog(
         }
         page.add(&storage_group);
     }
-    let _ = region;
 
     // === 2. 启动参数与模块选项（仅显示未放在主界面的选项，保证单一入口） ===
     let launch_group = adw::PreferencesGroup::new();
@@ -257,12 +255,7 @@ pub fn show_game_settings_dialog(
     }
     launch_group.add(&args_row);
 
-    let env_text = gs
-        .extra_env
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let env_text = hoyo_core::format_extra_env(&gs.extra_env);
     let env_row = adw::EntryRow::builder()
         .title("附加环境变量（KEY=VALUE 空格分隔）")
         .text(&env_text)
@@ -271,14 +264,7 @@ pub fn show_game_settings_dialog(
         let state = state.clone();
         let key_c = key.clone();
         env_row.connect_changed(move |row| {
-            let mut map = BTreeMap::new();
-            for token in row.text().split_whitespace() {
-                if let Some((k, v)) = token.split_once('=')
-                    && !k.trim().is_empty()
-                {
-                    map.insert(k.trim().to_string(), v.to_string());
-                }
-            }
+            let map = hoyo_core::parse_extra_env(&row.text());
             state
                 .borrow_mut()
                 .config
@@ -504,9 +490,42 @@ where
     });
 }
 
+fn read_log_tail(path: &std::path::Path) -> String {
+    const MAX_BYTES: u64 = 512 * 1024;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return format!("暂无日志文件：{}", path.display());
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let truncated = len > MAX_BYTES;
+    if truncated && file.seek(SeekFrom::End(-(MAX_BYTES as i64))).is_err() {
+        return format!("读取日志文件失败：{}", path.display());
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return format!("读取日志文件失败：{}", path.display());
+    }
+    let slice = if truncated {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            &buf[pos + 1..]
+        } else {
+            &buf[..]
+        }
+    } else {
+        &buf[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    if truncated {
+        format!(
+            "（日志较长，仅展示末尾 512 KB，完整路径：{}）\n\n{text}",
+            path.display()
+        )
+    } else {
+        text.into_owned()
+    }
+}
+
 pub fn show_log_dialog(parent: &adw::ApplicationWindow, title: &str, path: &std::path::Path) {
-    let content = std::fs::read_to_string(path)
-        .unwrap_or_else(|_| format!("暂无日志文件：{}", path.display()));
+    let content = read_log_tail(path);
     let win = adw::Dialog::new();
     win.set_title(title);
     win.set_content_width(720);

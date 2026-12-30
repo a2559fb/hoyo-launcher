@@ -209,6 +209,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                 let mut st = state.borrow_mut();
                 if st.cached_backgrounds.contains_key(&key)
                     || st.loading_backgrounds.contains(&key)
+                    || st.failed_backgrounds.contains(&key)
                 {
                     return;
                 }
@@ -433,6 +434,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                 st.custom_warnings = warnings;
                 st.cached_backgrounds.clear();
                 st.loading_backgrounds.clear();
+                st.failed_backgrounds.clear();
                 st.ensure_valid_selection();
             }
             refresh_all();
@@ -450,6 +452,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                     return;
                 }
                 st.proton_downloading = true;
+                st.proton_download_progress = Some((0, 0, "正在准备下载 dwproton…".into()));
                 (
                     st.paths.runners_dir.clone(),
                     ctx.http.clone(),
@@ -503,6 +506,18 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                 let desc = module.descriptor();
                 let region = st.current_region_for(&desc);
                 let id = GameId::new(desc.key.clone(), region);
+                let storage_mode = st.config.effective_storage_mode(&desc);
+                let is_busy_running = if storage_mode == StorageMode::Merged {
+                    st.running_games.iter().any(|g| g.key == desc.key)
+                        || st.launching_games.iter().any(|g| g.key == desc.key)
+                } else {
+                    st.running_games.contains(&id) || st.launching_games.contains(&id)
+                };
+                if is_busy_running {
+                    drop(st);
+                    show_toast("游戏正在运行，请先关闭游戏再执行此操作".into());
+                    return;
+                }
                 let gs = st.config.game_settings_for_desc(&desc);
                 let control = Arc::new(DownloadControl::new());
                 let label = if is_verify {
@@ -525,7 +540,6 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                     control: control.clone(),
                     paused: false,
                 });
-                st.task_handles.insert(id.clone(), control.clone());
                 (
                     module,
                     id,
@@ -618,6 +632,18 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                 let desc = module.descriptor();
                 let region = st.current_region_for(&desc);
                 let id = GameId::new(desc.key.clone(), region);
+                let storage_mode = st.config.effective_storage_mode(&desc);
+                let is_busy_running = if storage_mode == StorageMode::Merged {
+                    st.running_games.iter().any(|g| g.key == desc.key)
+                        || st.launching_games.iter().any(|g| g.key == desc.key)
+                } else {
+                    st.running_games.contains(&id) || st.launching_games.contains(&id)
+                };
+                if is_busy_running {
+                    drop(st);
+                    show_toast("游戏正在运行，请先关闭游戏再执行此操作".into());
+                    return;
+                }
                 let gs = st.config.game_settings_for_desc(&desc);
                 let control = Arc::new(DownloadControl::new());
                 st.active_task = Some(ActiveTask {
@@ -635,7 +661,6 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                     control: control.clone(),
                     paused: false,
                 });
-                st.task_handles.insert(id.clone(), control.clone());
                 (
                     module,
                     id,
@@ -726,6 +751,18 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                 let desc = module.descriptor();
                 let region = st.current_region_for(&desc);
                 let id = GameId::new(desc.key.clone(), region);
+                let storage_mode = st.config.effective_storage_mode(&desc);
+                let is_busy_running = if storage_mode == StorageMode::Merged {
+                    st.running_games.iter().any(|g| g.key == desc.key)
+                        || st.launching_games.iter().any(|g| g.key == desc.key)
+                } else {
+                    st.running_games.contains(&id) || st.launching_games.contains(&id)
+                };
+                if is_busy_running {
+                    drop(st);
+                    show_toast("游戏正在运行，请先关闭游戏再执行此操作".into());
+                    return;
+                }
                 let gs = st.config.game_settings_for_desc(&desc);
                 let control = Arc::new(DownloadControl::new());
                 st.active_task = Some(ActiveTask {
@@ -743,7 +780,6 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                     control: control.clone(),
                     paused: false,
                 });
-                st.task_handles.insert(id.clone(), control.clone());
                 (
                     module,
                     id,
@@ -846,6 +882,13 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                     show_toast("已有任务进行中".into());
                     return;
                 }
+                if st.running_games.iter().any(|g| g.key == desc.key)
+                    || st.launching_games.iter().any(|g| g.key == desc.key)
+                {
+                    drop(st);
+                    show_toast("游戏正在运行，请先关闭游戏再执行此操作".into());
+                    return;
+                }
                 let disk = st.merged_disk_region(&module);
                 let cur = st.current_region_for(&desc);
                 let (from, to) = match disk {
@@ -870,7 +913,6 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                     control: control.clone(),
                     paused: false,
                 });
-                st.task_handles.insert(task_id.clone(), control.clone());
                 (
                     module,
                     task_id,
@@ -1248,7 +1290,12 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         let mut cfg = st.config.clone();
                         cfg.set_game_visible(&st.registry, &probed_id.key, true);
                         cfg.game_settings_mut(&probed_id.key).active_region = probed_id.region;
-                        cfg.set_custom_game_dir(&probed_id, path.clone());
+                        if let Some(module) = st.registry.get(&probed_id.key) {
+                            let desc = module.descriptor();
+                            cfg.set_custom_game_dir_for_desc(&desc, probed_id.region, path.clone());
+                        } else {
+                            cfg.set_custom_game_dir(&probed_id, path.clone());
+                        }
                         st.config = cfg;
                         st.selected_game = Some(probed_id.key.clone());
                         st.save_config();
@@ -1261,12 +1308,23 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         probed_id.region.display_name()
                     ));
                 } else {
-                    let Some(id) = state.borrow().current_game_id() else {
+                    let updated = {
+                        let mut st = state.borrow_mut();
+                        if let Some(module) = st.selected_module() {
+                            let desc = module.descriptor();
+                            let region = st.current_region_for(&desc);
+                            st.config
+                                .set_custom_game_dir_for_desc(&desc, region, path.clone());
+                            st.save_config();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !updated {
                         show_toast("未识别到已知游戏可执行文件".into());
                         return;
-                    };
-                    state.borrow_mut().config.set_custom_game_dir(&id, path);
-                    state.borrow().save_config();
+                    }
                     refresh_all();
                     show_toast("已关联目录（未识别到可执行文件，请确认路径）".into());
                 }
@@ -1279,13 +1337,20 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
         let refresh_all = refresh_all.clone();
         let show_toast = show_toast.clone();
         Rc::new(move || {
-            let Some(id) = state.borrow().current_game_id() else {
-                return;
-            };
-            {
+            let cleared = {
                 let mut st = state.borrow_mut();
-                st.config.clear_custom_game_dir(&id);
-                st.save_config();
+                if let Some(module) = st.selected_module() {
+                    let desc = module.descriptor();
+                    let region = st.current_region_for(&desc);
+                    st.config.clear_custom_game_dir_for_desc(&desc, region);
+                    st.save_config();
+                    true
+                } else {
+                    false
+                }
+            };
+            if !cleared {
+                return;
             }
             refresh_all();
             show_toast("已恢复默认安装目录".into());
@@ -1305,6 +1370,10 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                 let region = st.current_region_for(&desc);
                 st.config.resolve_game_dir(&desc, region)
             };
+            if !dir.exists() {
+                show_toast(format!("目录尚未创建：{}", dir.display()));
+                return;
+            }
             if let Err(e) = std::process::Command::new("xdg-open").arg(&dir).spawn() {
                 show_toast(format!("无法打开目录：{e}"));
             }
@@ -1597,7 +1666,11 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
             let refresh_all = refresh_all.clone();
             let show_toast = show_toast.clone();
             Rc::new(move || {
-                state.borrow_mut().rescan_env();
+                {
+                    let mut st = state.borrow_mut();
+                    st.rescan_env();
+                    st.failed_backgrounds.clear();
+                }
                 refresh_all();
                 fetch();
                 show_toast("正在刷新运行环境与游戏版本状态…".into());
@@ -1671,7 +1744,15 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         refresh_all();
                     }
                     UiEvent::RemoteStatusLoaded { game_id, status } => {
-                        state.borrow_mut().remote_statuses.insert(game_id, status);
+                        {
+                            let mut st = state.borrow_mut();
+                            if status.background_url.is_some()
+                                && !st.cached_backgrounds.contains_key(&game_id.key)
+                            {
+                                st.failed_backgrounds.remove(&game_id.key);
+                            }
+                            st.remote_statuses.insert(game_id, status);
+                        }
                         refresh_all();
                     }
                     UiEvent::RemoteStatusFailed { game_id, error } => {
@@ -1690,7 +1771,10 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                                 &bytes,
                                 stride,
                             );
+                            st.failed_backgrounds.remove(&key);
                             st.cached_backgrounds.insert(key, texture.upcast());
+                        } else {
+                            st.failed_backgrounds.insert(key);
                         }
                         drop(st);
                         refresh_all();
@@ -1700,7 +1784,10 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         let mut st = state.borrow_mut();
                         st.loading_backgrounds.remove(&key);
                         if let Some(tex) = texture {
+                            st.failed_backgrounds.remove(&key);
                             st.cached_backgrounds.insert(key, tex);
+                        } else {
+                            st.failed_backgrounds.insert(key);
                         }
                         drop(st);
                         refresh_all();
@@ -1721,7 +1808,6 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         {
                             let mut st = state.borrow_mut();
                             st.active_task = None;
-                            st.task_handles.remove(&game_id);
                             if let Some(r) = new_active_region {
                                 st.config.game_settings_mut(&game_id.key).active_region = r;
                                 st.save_config();
@@ -1735,11 +1821,7 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         error,
                         cancelled,
                     } => {
-                        {
-                            let mut st = state.borrow_mut();
-                            st.active_task = None;
-                            st.task_handles.remove(&game_id);
-                        }
+                        state.borrow_mut().active_task = None;
                         refresh_all();
                         if cancelled {
                             show_toast(error);
@@ -1755,19 +1837,26 @@ fn build_ui(app: &adw::Application) -> Rc<WindowLifecycle> {
                         total,
                         label,
                     } => {
-                        let _ = (downloaded, total, label);
+                        state.borrow_mut().proton_download_progress =
+                            Some((downloaded, total, label));
+                        refresh_all();
                     }
                     UiEvent::ProtonDownloadFinished(install) => {
                         {
                             let mut st = state.borrow_mut();
                             st.proton_downloading = false;
+                            st.proton_download_progress = None;
                             st.rescan_env();
                         }
                         refresh_all();
                         show_toast(format!("已下载 {}", install.display_name));
                     }
                     UiEvent::ProtonDownloadFailed(error) => {
-                        state.borrow_mut().proton_downloading = false;
+                        {
+                            let mut st = state.borrow_mut();
+                            st.proton_downloading = false;
+                            st.proton_download_progress = None;
+                        }
                         refresh_all();
                         show_toast(format!("下载 dwproton 失败：{error}"));
                     }

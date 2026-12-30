@@ -300,3 +300,62 @@ options = { use_umu_steam = true }
     assert_eq!(gs.int_option("fps_unlock_target", 120), 120);
     assert_eq!(gs.string_option("fps_unlock_custom_path"), None);
 }
+
+#[test]
+fn merged_storage_shares_custom_dir_while_separate_keeps_per_region() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let reg = make_registry();
+    let genshin_desc = reg.get(&GameKey::new("genshin")).unwrap().descriptor();
+    let starrail_desc = reg.get(&GameKey::new("starrail")).unwrap().descriptor();
+
+    let mut cfg = AppConfig::default_with_paths(&paths);
+    cfg.game_settings_mut(&GameKey::new("genshin")).storage_mode = StorageMode::Merged;
+    let shared_custom = dir.path().join("my-genshin-merged");
+    cfg.set_custom_game_dir_for_desc(&genshin_desc, Region::Cn, shared_custom.clone());
+
+    assert!(cfg.has_custom_game_dir(&genshin_desc, Region::Cn));
+    assert!(cfg.has_custom_game_dir(&genshin_desc, Region::Global));
+    assert_eq!(
+        cfg.resolve_game_dir(&genshin_desc, Region::Cn),
+        shared_custom
+    );
+    assert_eq!(
+        cfg.resolve_game_dir(&genshin_desc, Region::Global),
+        shared_custom
+    );
+
+    let updated_custom = dir.path().join("my-genshin-merged-2");
+    cfg.set_custom_game_dir_for_desc(&genshin_desc, Region::Global, updated_custom.clone());
+    assert_eq!(
+        cfg.game_settings(&GameKey::new("genshin"))
+            .custom_dirs
+            .len(),
+        1
+    );
+    assert_eq!(
+        cfg.resolve_game_dir(&genshin_desc, Region::Cn),
+        updated_custom
+    );
+
+    cfg.clear_custom_game_dir_for_desc(&genshin_desc, Region::Cn);
+    assert!(!cfg.has_custom_game_dir(&genshin_desc, Region::Cn));
+    assert!(!cfg.has_custom_game_dir(&genshin_desc, Region::Global));
+
+    // Separate 模式下各区服保持独立。
+    let hsr_cn = dir.path().join("hsr-cn");
+    let hsr_gl = dir.path().join("hsr-gl");
+    cfg.set_custom_game_dir_for_desc(&starrail_desc, Region::Cn, hsr_cn.clone());
+    assert!(cfg.has_custom_game_dir(&starrail_desc, Region::Cn));
+    assert!(!cfg.has_custom_game_dir(&starrail_desc, Region::Global));
+    assert_eq!(cfg.resolve_game_dir(&starrail_desc, Region::Cn), hsr_cn);
+    assert_eq!(
+        cfg.resolve_game_dir(&starrail_desc, Region::Global),
+        paths.default_games_dir.join("StarRail-Global")
+    );
+    cfg.set_custom_game_dir_for_desc(&starrail_desc, Region::Global, hsr_gl.clone());
+    cfg.clear_custom_game_dir_for_desc(&starrail_desc, Region::Cn);
+    assert!(!cfg.has_custom_game_dir(&starrail_desc, Region::Cn));
+    assert!(cfg.has_custom_game_dir(&starrail_desc, Region::Global));
+    assert_eq!(cfg.resolve_game_dir(&starrail_desc, Region::Global), hsr_gl);
+}

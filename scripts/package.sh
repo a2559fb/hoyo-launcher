@@ -144,6 +144,9 @@ fi
 
 export VERSION RELEASE PKG_ARCH BIN_PATH
 
+RENDERED_NFPM="$STAGE_DIR/nfpm.yaml"
+awk -v bin="$BIN_PATH" '{ gsub(/\$\{BIN_PATH\}/, bin); print }' packaging/nfpm.yaml > "$RENDERED_NFPM"
+
 echo "==> 开始打包 (version=${VERSION}, release=${RELEASE}, arch=${PKG_ARCH})"
 for target in "${TARGETS[@]}"; do
     case "$target" in
@@ -152,7 +155,7 @@ for target in "${TARGETS[@]}"; do
         arch) packager="archlinux" ;;
     esac
     echo "  -> [$target] nfpm package -p $packager"
-    nfpm package -f packaging/nfpm.yaml -p "$packager" -t "$OUT_DIR"
+    nfpm package -f "$RENDERED_NFPM" -p "$packager" -t "$OUT_DIR"
 done
 
 (

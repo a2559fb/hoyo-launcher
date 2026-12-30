@@ -3,6 +3,7 @@ use hoyo_core::api::{
     SophonManifestProto, build_http_client, fetch_manifest_proto, filter_base_manifests_by_voice,
     filter_manifests_by_voice,
 };
+use hoyo_core::downloader::archive_engine::sanitize_archive_filename;
 use hoyo_core::downloader::region_switch::{compute_switch_plan, switch_region_with_sources};
 use hoyo_core::downloader::sophon_engine::{
     AssetSource, apply_predownload, filter_blacklisted_sources, predownload_with_sources,
@@ -812,4 +813,267 @@ fn prune_removed_assets_only_deletes_previous_managed_files() {
     assert!(!game_dir.join("data/obsolete.bin").exists());
     assert!(game_dir.join("data/kept.bin").is_file());
     assert!(game_dir.join("user-file.txt").is_file());
+}
+
+#[test]
+fn sanitize_archive_filename_blocks_traversal() {
+    assert_eq!(
+        sanitize_archive_filename("Beyond_Release.zip.001").unwrap(),
+        "Beyond_Release.zip.001"
+    );
+    for bad in ["", ".", "..", "../evil.zip", "dir/evil.zip", "dir\\evil.zip", "a..b.zip"] {
+        assert!(sanitize_archive_filename(bad).is_err(), "应拒绝非法文件名: {bad}");
+    }
+}
+
+#[tokio::test]
+async fn switch_region_rolls_back_on_cancel_during_diff() {
+    let mut store = HashMap::new();
+    let shared_cn = make_asset(
+        "YuanShen_Data/common.blk",
+        b"identical",
+        "chk_rb_common",
+        &mut store,
+    );
+    let shared_gl = AssetProperty {
+        asset_name: "GenshinImpact_Data/common.blk".into(),
+        ..shared_cn.clone()
+    };
+    let cn_exe = make_asset("YuanShen.exe", b"cn-exe", "chk_rb_cn", &mut store);
+    let gl_exe = make_asset("GenshinImpact.exe", b"gl-exe", "chk_rb_gl", &mut store);
+
+    let base_url = start_chunk_server(store).await;
+    let client = build_http_client().unwrap();
+    let tmp = tempdir().unwrap();
+    let games_dir = tmp.path().join("games");
+    let game_dir = games_dir.join("genshin");
+    let state_dir = tmp.path().join("state");
+    let control = Arc::new(DownloadControl::new());
+
+    let cn_src = vec![AssetSource {
+        url_prefix: base_url.clone(),
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![shared_cn, cn_exe],
+    }];
+    let gl_src = vec![AssetSource {
+        url_prefix: base_url,
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![shared_gl, gl_exe],
+    }];
+
+    sync_assets_streaming(
+        &client,
+        &game_dir,
+        &state_dir,
+        "genshin_rb",
+        "7.4.0",
+        &cn_src,
+        None,
+        2,
+        &control,
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+
+    // 在 Step 3 差异检查开始时触发取消，验证已暂存文件和重命名的数据目录完整回滚。
+    let spec = GenshinModule::switch_spec();
+    let cancel_ctrl = Arc::clone(&control);
+    let res = switch_region_with_sources(
+        &client,
+        &spec,
+        Region::Cn,
+        Region::Global,
+        "7.4.0",
+        &games_dir,
+        &game_dir,
+        &state_dir,
+        &cn_src,
+        &gl_src,
+        2,
+        &control,
+        &mut |p| {
+            if p.phase == TaskPhase::SwitchingRegion && p.total_items > 0 {
+                cancel_ctrl.cancel();
+            }
+        },
+    )
+    .await;
+
+    assert!(matches!(res, Err(hoyo_core::CoreError::Cancelled)));
+    assert!(game_dir.join("YuanShen.exe").is_file());
+    assert!(game_dir.join("YuanShen_Data/common.blk").is_file());
+    assert!(!game_dir.join("GenshinImpact_Data").exists());
+}
+
+#[tokio::test]
+async fn switch_region_refreshes_cached_config_ini_version() {
+    let mut store = HashMap::new();
+    let cn_exe = make_asset("YuanShen.exe", b"cn-740", "chk_v_cn", &mut store);
+    let gl_exe = make_asset("GenshinImpact.exe", b"gl-740", "chk_v_gl", &mut store);
+
+    let base_url = start_chunk_server(store).await;
+    let client = build_http_client().unwrap();
+    let tmp = tempdir().unwrap();
+    let games_dir = tmp.path().join("games");
+    let game_dir = games_dir.join("GenshinImpact");
+    let state_dir = tmp.path().join("state");
+    let control = Arc::new(DownloadControl::new());
+
+    let cn_src = vec![AssetSource {
+        url_prefix: base_url.clone(),
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![cn_exe],
+    }];
+    let gl_src = vec![AssetSource {
+        url_prefix: base_url,
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![gl_exe],
+    }];
+
+    sync_assets_streaming(
+        &client,
+        &game_dir,
+        &state_dir,
+        "genshin_ini",
+        "7.4.0",
+        &cn_src,
+        None,
+        2,
+        &control,
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+
+    // 预置旧版国际服 config.ini 缓存（含额外字段）。
+    let cache_gl = games_dir
+        .join(".region_cache")
+        .join("GenshinImpact")
+        .join("global");
+    std::fs::create_dir_all(&cache_gl).unwrap();
+    std::fs::write(
+        cache_gl.join("config.ini"),
+        "[General]\nchannel=1\ncps=hoyoverse\nsub_channel=0\ngame_version=7.3.0\ncustom_note=keep_me\n",
+    )
+    .unwrap();
+
+    let spec = GenshinModule::switch_spec();
+    switch_region_with_sources(
+        &client,
+        &spec,
+        Region::Cn,
+        Region::Global,
+        "7.4.0",
+        &games_dir,
+        &game_dir,
+        &state_dir,
+        &cn_src,
+        &gl_src,
+        2,
+        &control,
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+
+    let ini = hoyo_core::GameConfigIni::read(&game_dir).unwrap();
+    assert_eq!(ini.game_version.as_deref(), Some("7.4.0"));
+    assert_eq!(ini.guess_region(), Some(Region::Global));
+    assert!(ini.format().contains("custom_note=keep_me"));
+}
+
+#[tokio::test]
+async fn apply_predownload_honors_blacklist_and_prunes_stale_assets() {
+    let mut store = HashMap::new();
+    let v1_keep = make_asset("data/keep.blk", b"keep-v1", "chk_ap_k1", &mut store);
+    let v1_old = make_asset("data/old.blk", b"old-v1", "chk_ap_old", &mut store);
+    let v2_keep = make_asset("data/keep.blk", b"keep-v2", "chk_ap_k2", &mut store);
+    let v2_blacklisted = make_asset(
+        "data/deleted_audio.pck",
+        b"should-not-restore",
+        "chk_ap_bl",
+        &mut store,
+    );
+
+    let base_url = start_chunk_server(store).await;
+    let client = build_http_client().unwrap();
+    let tmp = tempdir().unwrap();
+    let game_dir = tmp.path().join("game");
+    let state_dir = tmp.path().join("state");
+    let control = Arc::new(DownloadControl::new());
+    let target = StarRailModule::hyp_target(Region::Cn);
+
+    let src_v1 = vec![AssetSource {
+        url_prefix: base_url.clone(),
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![v1_keep, v1_old],
+    }];
+
+    // 手动写入 v1 受管清单并落盘 v1 文件，模拟此前由启动器安装。
+    sync_assets_streaming(
+        &client,
+        &game_dir,
+        &state_dir,
+        &target.biz,
+        "1.0.0",
+        &src_v1,
+        None,
+        2,
+        &control,
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join(format!("{}.assets.json", target.biz)),
+        serde_json::json!({ "assets": ["data/keep.blk", "data/old.blk"] }).to_string(),
+    )
+    .unwrap();
+
+    // 写入黑名单，标记 deleted_audio.pck 无需下载。
+    let bl_path = target.download_blacklist_path(&game_dir).unwrap();
+    std::fs::create_dir_all(bl_path.parent().unwrap()).unwrap();
+    std::fs::write(&bl_path, "{\"fileName\":\"data\\\\deleted_audio.pck\"}\n").unwrap();
+
+    let src_v2 = vec![AssetSource {
+        url_prefix: base_url,
+        url_suffix: String::new(),
+        compressed: true,
+        assets: vec![v2_keep, v2_blacklisted],
+    }];
+    predownload_with_sources(
+        &client,
+        &game_dir,
+        "2.0.0",
+        &src_v2,
+        2,
+        &control,
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+
+    apply_predownload(
+        &client,
+        &target,
+        &game_dir,
+        &state_dir,
+        2,
+        &control,
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(std::fs::read(game_dir.join("data/keep.blk")).unwrap(), b"keep-v2");
+    assert!(!game_dir.join("data/old.blk").exists());
+    assert!(!game_dir.join("data/deleted_audio.pck").exists());
+    assert!(!game_dir.join(".predownload").exists());
 }

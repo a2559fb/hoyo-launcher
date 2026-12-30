@@ -8,3 +8,5 @@ packaging/arch/*.pkg.tar.*
 .DS_Store
 .idea/
 .vscode/
+node_modules/
+docs/.vitepress/

@@ -8,7 +8,7 @@ use hoyo_core::{
     GameId, GameKey, GameOptionKind, GpuMode, PrefixMode, ProtonResolution, Region, StorageMode,
 };
 
-use crate::state::{AppState, progress_subtitle};
+use crate::state::{AppState, format_bytes, progress_subtitle};
 
 #[derive(Clone, Copy)]
 pub enum PrimaryAction {
@@ -55,6 +55,18 @@ enum RenderedOptionControl {
     },
 }
 
+type OptionSignature = (
+    GameKey,
+    Vec<(
+        String,
+        String,
+        String,
+        GameOptionKind,
+        Option<String>,
+        Option<String>,
+    )>,
+);
+
 pub struct GameView {
     pub page: adw::NavigationPage,
     stack: gtk::Stack,
@@ -81,7 +93,7 @@ pub struct GameView {
     progress_subtitle: gtk::Label,
     pause_btn: gtk::Button,
     module_options_container: gtk::Box,
-    rendered_options_key: RefCell<Option<GameKey>>,
+    rendered_options_sig: RefCell<Option<OptionSignature>>,
     option_controls: RefCell<Vec<RenderedOptionControl>>,
     options_suppress: Rc<Cell<bool>>,
     on_toggle_option: Rc<dyn Fn(String, bool)>,
@@ -398,7 +410,7 @@ impl GameView {
             progress_subtitle,
             pause_btn,
             module_options_container,
-            rendered_options_key: RefCell::new(None),
+            rendered_options_sig: RefCell::new(None),
             option_controls: RefCell::new(Vec::new()),
             options_suppress: Rc::new(Cell::new(false)),
             on_toggle_option: cb.on_toggle_option,
@@ -519,6 +531,7 @@ impl GameView {
         } else if let Some(ref loc) = local {
             if let (Some(pre), Some(rm)) = (&local_pre, remote_main)
                 && pre.tag == rm
+                && loc.version.as_deref() != Some(rm)
                 && desc.capabilities.supports_predownload
             {
                 ("应用预下载", PrimaryAction::ApplyPredownload, true)
@@ -565,6 +578,17 @@ impl GameView {
         if st.umu_path.is_none() {
             self.banner
                 .set_title("未检测到 umu-run，请先安装 umu-launcher 后再启动游戏");
+            self.banner.set_button_label(None);
+            self.banner.set_revealed(true);
+        } else if st.proton_downloading {
+            let title = match &st.proton_download_progress {
+                Some((dl, total, label)) if *total > 0 => {
+                    format!("{label}：{} / {}", format_bytes(*dl), format_bytes(*total))
+                }
+                Some((_, _, label)) => label.clone(),
+                None => "正在下载 dwproton 兼容层…".into(),
+            };
+            self.banner.set_title(&title);
             self.banner.set_button_label(None);
             self.banner.set_revealed(true);
         } else if matches!(
@@ -667,7 +691,7 @@ impl GameView {
         }
         self.row_storage.set_subtitle(&storage_sub);
         self.row_reset_dir_btn
-            .set_visible(gs.custom_dirs.contains_key(&region));
+            .set_visible(st.config.has_custom_game_dir(&desc, region));
     }
 
     fn sync_module_options(
@@ -678,7 +702,23 @@ impl GameView {
     ) {
         let main_opts: Vec<&hoyo_core::GameOptionSpec> =
             options.iter().filter(|o| o.show_in_main_view).collect();
-        if self.rendered_options_key.borrow().as_ref() != Some(key) {
+        let sig: OptionSignature = (
+            key.clone(),
+            main_opts
+                .iter()
+                .map(|o| {
+                    (
+                        o.key.clone(),
+                        o.title.clone(),
+                        o.subtitle.clone(),
+                        o.kind.clone(),
+                        o.main_view_group.clone(),
+                        o.depends_on.clone(),
+                    )
+                })
+                .collect(),
+        );
+        if self.rendered_options_sig.borrow().as_ref() != Some(&sig) {
             while let Some(child) = self.module_options_container.first_child() {
                 self.module_options_container.remove(&child);
             }
@@ -762,7 +802,7 @@ impl GameView {
             self.module_options_container
                 .set_visible(!main_opts.is_empty());
             *self.option_controls.borrow_mut() = controls;
-            *self.rendered_options_key.borrow_mut() = Some(key.clone());
+            *self.rendered_options_sig.borrow_mut() = Some(sig);
         }
 
         let is_dep_enabled = |dep: Option<&str>| -> bool {

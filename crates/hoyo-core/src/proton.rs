@@ -313,7 +313,14 @@ async fn fetch_latest_via_web(client: &reqwest::Client) -> Result<ProtonReleaseA
 
     let expanded_url =
         format!("https://github.com/{DWPROTON_MIRROR_REPO}/releases/expanded_assets/{tag}");
-    let html = client.get(&expanded_url).send().await?.text().await?;
+    let expanded_resp = client.get(&expanded_url).send().await?;
+    if !expanded_resp.status().is_success() {
+        return Err(CoreError::Api {
+            code: expanded_resp.status().as_u16() as i64,
+            message: format!("无法访问 {expanded_url}"),
+        });
+    }
+    let html = expanded_resp.text().await?;
     let prefix = format!("/{DWPROTON_MIRROR_REPO}/releases/download/{tag}/");
 
     for part in html.split(&prefix).skip(1) {
@@ -340,6 +347,15 @@ fn is_dwproton_archive(name: &str) -> bool {
     name.contains("x86_64") && (name.ends_with(".tar.xz") || name.ends_with(".tar.zst"))
 }
 
+fn is_safe_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains("..")
+}
+
 /// 下载并流式解压最新 dwproton 到受管目录。
 pub async fn download_latest_dwproton<F>(
     client: &reqwest::Client,
@@ -351,6 +367,12 @@ where
     F: FnMut(u64, u64, &str) + Send,
 {
     let asset = find_latest_dwproton_asset(client).await?;
+    if !is_safe_segment(&asset.tag) || !is_safe_segment(&asset.name) {
+        return Err(CoreError::Other(format!(
+            "dwproton release 名称异常: tag={}, name={}",
+            asset.tag, asset.name
+        )));
+    }
     std::fs::create_dir_all(managed_root).map_err(|e| CoreError::io_path(managed_root, e))?;
 
     let target_dir = managed_root.join(&asset.tag);
@@ -381,17 +403,32 @@ where
     let mut downloaded = 0u64;
 
     while let Some(chunk) = stream.next().await {
-        control.wait_if_paused_or_cancelled().await?;
-        let bytes = chunk?;
-        file.write_all(&bytes)
-            .await
-            .map_err(|e| CoreError::io_path(&archive_path, e))?;
+        if let Err(err) = control.wait_if_paused_or_cancelled().await {
+            drop(file);
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(err);
+        }
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(err) => {
+                drop(file);
+                let _ = std::fs::remove_file(&archive_path);
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = file.write_all(&bytes).await {
+            drop(file);
+            let _ = std::fs::remove_file(&archive_path);
+            return Err(CoreError::io_path(&archive_path, err));
+        }
         downloaded += bytes.len() as u64;
         on_progress(downloaded, total, "正在下载 dwproton");
     }
-    file.flush()
-        .await
-        .map_err(|e| CoreError::io_path(&archive_path, e))?;
+    if let Err(err) = file.flush().await {
+        drop(file);
+        let _ = std::fs::remove_file(&archive_path);
+        return Err(CoreError::io_path(&archive_path, err));
+    }
     drop(file);
 
     on_progress(downloaded, total, "正在解压 dwproton");
@@ -399,11 +436,20 @@ where
     let archive_clone = archive_path.clone();
     let extract_clone = extract_tmp.clone();
     let asset_name = asset.name.clone();
-    let inner_dir = tokio::task::spawn_blocking(move || {
+    let inner_dir = match tokio::task::spawn_blocking(move || {
         extract_proton_archive(&archive_clone, &extract_clone, &asset_name)
     })
     .await
-    .map_err(|e| CoreError::ExtractFailed(e.to_string()))??;
+    .map_err(|e| CoreError::ExtractFailed(e.to_string()))
+    .and_then(|r| r)
+    {
+        Ok(dir) => dir,
+        Err(err) => {
+            let _ = std::fs::remove_file(&archive_path);
+            let _ = std::fs::remove_dir_all(&extract_tmp);
+            return Err(err);
+        }
+    };
 
     let _ = std::fs::remove_file(&archive_path);
     if target_dir.exists() {

@@ -308,6 +308,37 @@ pub fn format_command_preview(spec: &LaunchSpec) -> String {
     parts.join(" ")
 }
 
+/// 解析 `KEY=VALUE` 空格分隔环境变量字符串，支持引号包裹含空格的值。
+pub fn parse_extra_env(input: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for token in split_args(input) {
+        if let Some((k, v)) = token.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                map.insert(key.to_string(), v.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// 将环境变量映射格式化为可被 `parse_extra_env` 无损解析的字符串。
+pub fn format_extra_env(env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(k, v)| {
+            let needs_quote = v
+                .chars()
+                .any(|c| c.is_whitespace() || c == '\'' || c == '"');
+            if needs_quote {
+                format!("{k}={}", crate::fps_unlock::shlex_quote(v))
+            } else {
+                format!("{k}={v}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// 轻量参数拆分（支持双引号与单引号，避免引入额外依赖）。
 pub fn split_args(input: &str) -> Vec<String> {
     let mut args = Vec::new();

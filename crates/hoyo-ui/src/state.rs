@@ -116,15 +116,16 @@ pub struct AppState {
     pub remote_statuses: BTreeMap<GameId, RemoteGameStatus>,
     pub cached_backgrounds: BTreeMap<GameKey, gtk4::gdk::Texture>,
     pub loading_backgrounds: BTreeSet<GameKey>,
+    pub failed_backgrounds: BTreeSet<GameKey>,
     pub active_task: Option<ActiveTask>,
     pub proton_downloading: bool,
+    pub proton_download_progress: Option<(u64, u64, String)>,
     pub hyp_discovering: bool,
     pub custom_warnings: Vec<String>,
     pub running_games: BTreeSet<GameId>,
     pub launching_games: BTreeSet<GameId>,
     pub updating_tools: BTreeSet<(GameKey, String)>,
     pub running_winecfg_prefixes: BTreeSet<PathBuf>,
-    pub task_handles: BTreeMap<GameId, Arc<DownloadControl>>,
 }
 
 impl AppState {
@@ -154,15 +155,16 @@ impl AppState {
             remote_statuses: BTreeMap::new(),
             cached_backgrounds: BTreeMap::new(),
             loading_backgrounds: BTreeSet::new(),
+            failed_backgrounds: BTreeSet::new(),
             active_task: None,
             proton_downloading: false,
+            proton_download_progress: None,
             hyp_discovering: false,
             custom_warnings,
             running_games: BTreeSet::new(),
             launching_games: BTreeSet::new(),
             updating_tools: BTreeSet::new(),
             running_winecfg_prefixes: BTreeSet::new(),
-            task_handles: BTreeMap::new(),
         }
     }
 
@@ -235,7 +237,7 @@ impl AppState {
         module.detect_local(&dir, region)
     }
 
-    /// 合并储存模式下当前磁盘实际激活的区服（优先读取 `.region_cache` 标记）。
+    /// 合并储存模式下当前磁盘实际激活的区服（先确认目录内确实存在游戏可执行文件，避免陈旧标记误导）。
     pub fn merged_disk_region(&self, module: &Arc<dyn GameModule>) -> Option<Region> {
         let desc = module.descriptor();
         if !desc.capabilities.supports_region_switch
@@ -243,15 +245,23 @@ impl AppState {
         {
             return None;
         }
-        if let Some(region) =
-            hoyo_core::read_merged_active_region(&self.config.games_dir, &desc.dir_name)
-        {
-            return Some(region);
-        }
         let dir = self
             .config
             .resolve_game_dir(&desc, self.current_region_for(&desc));
-        module.probe_directory(&dir).map(|(r, _)| r)
+        if !dir.is_dir() {
+            return None;
+        }
+        let (probed_region, _) = module.probe_directory(&dir)?;
+        let exe_differs = module.exe_rel_path(Region::Cn) != module.exe_rel_path(Region::Global);
+        let ini_region = hoyo_core::GameConfigIni::read(&dir)
+            .ok()
+            .and_then(|c| c.guess_region());
+        if exe_differs || ini_region.is_some() {
+            Some(probed_region)
+        } else {
+            hoyo_core::read_merged_active_region(&self.config.games_dir, &desc.dir_name)
+                .or(Some(probed_region))
+        }
     }
 
     pub fn predownload_meta(&self, desc: &GameDescriptor, region: Region) -> Option<PredownloadMeta> {
