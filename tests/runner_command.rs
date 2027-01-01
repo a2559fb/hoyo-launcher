@@ -4,8 +4,9 @@ use hoyo_core::{
     GameOptionKind, GpuInfo, GpuVendor, HypAutoGameModule, HypDiscoveredGame, HypDiscoveredRegion,
     LaunchRequest, LauncherPaths, PrefixMode, Region, WinecfgRequest, build_launch_spec,
     build_winecfg_spec, download_latest_fps_unlocker_from, format_extra_env,
-    managed_fps_unlocker_dir, parse_extra_env, read_fps_unlocker_metadata, resolve_fps_unlocker,
-    shlex_quote, spawn_winecfg,
+    managed_fps_unlocker_dir, parse_extra_env, parse_extra_env_with_warnings,
+    read_fps_unlocker_metadata, resolve_fps_unlocker, shlex_quote, spawn_winecfg,
+    validate_arg_syntax,
 };
 use hoyo_games::adapted::genshin::{
     OPT_FPS_UNLOCK, OPT_FPS_UNLOCK_CUSTOM_PATH, OPT_FPS_UNLOCK_INTERVAL_MS, OPT_FPS_UNLOCK_TARGET,
@@ -221,8 +222,14 @@ fn winecfg_spec_uses_game_prefix_without_game_install() {
     let mut cfg = AppConfig::default_with_paths(&paths);
     cfg.enable_gamemode = true;
     cfg.prefix_mode = PrefixMode::PerGame;
+    cfg.default_extra_env.insert("MANGOHUD".into(), "1".into());
+    cfg.default_extra_env
+        .insert("PROTON_VERB".into(), "ignored-global".into());
     let gs = cfg.game_settings_mut(&GameKey::new("genshin"));
     gs.set_bool_option("use_umu_steam", true);
+    gs.launch_wrapper = "gamescope -f --".into();
+    gs.working_dir_override = Some(PathBuf::from("/tmp/ignored-cwd"));
+    gs.extra_args = "-ignored-arg".into();
     gs.extra_env
         .insert("PROTON_ENABLE_WAYLAND".into(), "1".into());
     gs.extra_env
@@ -268,7 +275,11 @@ fn winecfg_spec_uses_game_prefix_without_game_install() {
     );
     assert_eq!(spec.env.get("PROTON_VERB").map(String::as_str), Some("run"));
     assert_eq!(spec.env.get("UMU_USE_STEAM").map(String::as_str), Some("0"));
+    assert_eq!(spec.env.get("MANGOHUD").map(String::as_str), Some("1"));
     assert!(!spec.env.contains_key("WINE_DISABLE_VULKAN_OPWR"));
+    // winecfg 不应受到游戏启动参数、包装命令或工作目录覆盖的影响。
+    assert_eq!(spec.program, PathBuf::from("/usr/bin/umu-run"));
+    assert_eq!(spec.args, vec!["winecfg".to_string()]);
 }
 
 #[test]
@@ -722,4 +733,109 @@ fn parse_and_format_extra_env_preserves_quoted_spaces() {
     let formatted = format_extra_env(&parsed);
     let reparsed = parse_extra_env(&formatted);
     assert_eq!(reparsed, parsed);
+
+    // 反斜杠、单引号与空值都必须能无损往返，避免被拆分器误当作转义。
+    let mut tricky = std::collections::BTreeMap::new();
+    tricky.insert("WINEDLLOVERRIDES".into(), "d3d11=n,b".into());
+    tricky.insert("BACKSLASH".into(), r"C:\\games\\foo".into());
+    tricky.insert("QUOTE".into(), "it's a 'test'".into());
+    tricky.insert("EMPTY".into(), String::new());
+    let formatted = format_extra_env(&tricky);
+    assert_eq!(parse_extra_env(&formatted), tricky);
+}
+
+#[test]
+fn extra_env_and_arg_syntax_validation_reports_ignored_items() {
+    let (parsed, warnings) = parse_extra_env_with_warnings(
+        "GOOD=1 NO_EQUALS 1BAD=2 =missing BAD-NAME=3 EMPTY=",
+    );
+    assert_eq!(parsed.get("GOOD").map(String::as_str), Some("1"));
+    assert_eq!(parsed.get("EMPTY").map(String::as_str), Some(""));
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(warnings.len(), 4);
+    assert!(warnings.iter().any(|w| w.contains("NO_EQUALS")));
+    assert!(warnings.iter().any(|w| w.contains("1BAD")));
+    assert!(warnings.iter().any(|w| w.contains("不能为空")));
+    assert!(warnings.iter().any(|w| w.contains("BAD-NAME")));
+
+    assert_eq!(validate_arg_syntax("-screen-width 1920 --title 'My Game'"), None);
+    assert_eq!(validate_arg_syntax("\"unterminated").as_deref(), Some("存在未闭合的引号 \""));
+    assert_eq!(
+        validate_arg_syntax("trailing\\").as_deref(),
+        Some("末尾存在未完成的转义符")
+    );
+}
+
+#[test]
+fn runner_merges_global_game_env_wrapper_cwd_and_args() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let mut cfg = AppConfig::default_with_paths(&paths);
+    cfg.enable_gamemode = true;
+    cfg.default_extra_args = "-use-d3d12 -global-flag global-value".into();
+    cfg.default_extra_env.insert("MANGOHUD".into(), "1".into());
+    cfg.default_extra_env.insert("WINEDEBUG".into(), "warn".into());
+    {
+        let gs = cfg.game_settings_mut(&GameKey::new("zzz"));
+        gs.set_bool_option("dx12", true);
+        gs.launch_wrapper = "gamescope -f --".into();
+        gs.working_dir_override = Some(PathBuf::from("custom-workdir"));
+        gs.extra_args = "-game-flag".into();
+        gs.extra_env.insert("MANGOHUD".into(), "0".into());
+        gs.extra_env.insert("WINEDEBUG".into(), "-all".into());
+    }
+
+    let zzz = ZzzModule;
+    let desc = zzz.descriptor();
+    let game_dir = dir.path().join("zzz");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::write(game_dir.join("ZenlessZoneZero.exe"), b"").unwrap();
+    let req = LaunchRequest {
+        module: &zzz,
+        region: Region::Cn,
+        game_dir: &game_dir,
+        prefix_dir: &cfg.resolve_prefix_dir(&desc),
+        proton_path: &PathBuf::from("/opt/dwproton"),
+        config: &cfg,
+        umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
+        gamemode_path: Some(PathBuf::from("/usr/bin/gamemoderun")),
+        gpus: &[],
+        log_file: paths.logs_dir.join("nap_cn.log"),
+    };
+
+    let spec = build_launch_spec(&req, &[]).unwrap();
+    assert_eq!(spec.program, PathBuf::from("gamescope"));
+    assert_eq!(spec.args[0], "-f");
+    assert_eq!(spec.args[1], "--");
+    assert_eq!(spec.args[2], "/usr/bin/gamemoderun");
+    assert_eq!(spec.args[3], "/usr/bin/umu-run");
+    let d3d12_count = spec.args.iter().filter(|a| *a == "-use-d3d12").count();
+    assert_eq!(d3d12_count, 1, "模块参数与用户参数去重后只应保留一次");
+    let global_idx = spec.args.iter().position(|a| a == "-global-flag").unwrap();
+    let game_idx = spec.args.iter().position(|a| a == "-game-flag").unwrap();
+    assert!(global_idx < game_idx, "全局参数应位于当前游戏参数之前");
+    assert!(spec.args.contains(&"global-value".to_string()));
+    assert_eq!(spec.env.get("MANGOHUD").map(String::as_str), Some("0"));
+    assert_eq!(spec.env.get("WINEDEBUG").map(String::as_str), Some("-all"));
+    assert_eq!(spec.cwd, game_dir.join("custom-workdir"));
+    assert!(spec.using_gamemode);
+
+    // 使用绝对工作目录时亦按原路径生效。
+    let absolute_cwd = dir.path().join("abs-cwd");
+    cfg.game_settings_mut(&GameKey::new("zzz"))
+        .working_dir_override = Some(absolute_cwd.clone());
+    let req_abs = LaunchRequest {
+        module: &zzz,
+        region: Region::Cn,
+        game_dir: &game_dir,
+        prefix_dir: &cfg.resolve_prefix_dir(&desc),
+        proton_path: &PathBuf::from("/opt/dwproton"),
+        config: &cfg,
+        umu_path: Some(PathBuf::from("/usr/bin/umu-run")),
+        gamemode_path: Some(PathBuf::from("/usr/bin/gamemoderun")),
+        gpus: &[],
+        log_file: paths.logs_dir.join("nap_cn.log"),
+    };
+    let spec_abs = build_launch_spec(&req_abs, &[]).unwrap();
+    assert_eq!(spec_abs.cwd, absolute_cwd);
 }

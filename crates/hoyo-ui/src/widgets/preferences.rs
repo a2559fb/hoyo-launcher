@@ -183,6 +183,73 @@ pub fn show_preferences_dialog(
     behavior_group.add(&close_on_launch_row);
     behavior_group.add(&reopen_on_exit_row);
 
+    let defaults_group = adw::PreferencesGroup::new();
+    defaults_group.set_title("默认启动自定义");
+    defaults_group.set_description(Some(
+        "应用于所有游戏；启动参数按全局默认在前、当前游戏在后的顺序追加，同名环境变量由当前游戏覆盖。",
+    ));
+    let (default_args_text, default_env_text) = {
+        let st = state.borrow();
+        (
+            st.config.default_extra_args.clone(),
+            hoyo_core::format_extra_env(&st.config.default_extra_env),
+        )
+    };
+    let default_args_row = adw::EntryRow::builder()
+        .title("默认附加启动参数")
+        .text(&default_args_text)
+        .build();
+    let default_env_row = adw::EntryRow::builder()
+        .title("默认附加环境变量（KEY=VALUE 空格分隔）")
+        .text(&default_env_text)
+        .build();
+    let defaults_validation_row = adw::ActionRow::builder().title("输入检查").build();
+    defaults_validation_row.set_subtitle_lines(2);
+    defaults_validation_row.set_visible(false);
+    let refresh_defaults_validation: Rc<dyn Fn()> = {
+        let default_args_row = default_args_row.clone();
+        let default_env_row = default_env_row.clone();
+        let defaults_validation_row = defaults_validation_row.clone();
+        Rc::new(move || {
+            let mut warnings = Vec::new();
+            if let Some(err) = hoyo_core::validate_arg_syntax(&default_args_row.text()) {
+                warnings.push(format!("默认附加启动参数：{err}"));
+            }
+            let (_, env_warnings) =
+                hoyo_core::parse_extra_env_with_warnings(&default_env_row.text());
+            warnings.extend(env_warnings);
+            if warnings.is_empty() {
+                defaults_validation_row.set_visible(false);
+            } else {
+                defaults_validation_row.set_subtitle(&warnings.join("；"));
+                defaults_validation_row.set_visible(true);
+            }
+        })
+    };
+    refresh_defaults_validation();
+    {
+        let state = state.clone();
+        let refresh = refresh_defaults_validation.clone();
+        default_args_row.connect_changed(move |row| {
+            state.borrow_mut().config.default_extra_args = row.text().to_string();
+            state.borrow().save_config();
+            refresh();
+        });
+    }
+    {
+        let state = state.clone();
+        let refresh = refresh_defaults_validation.clone();
+        default_env_row.connect_changed(move |row| {
+            let (map, _) = hoyo_core::parse_extra_env_with_warnings(&row.text());
+            state.borrow_mut().config.default_extra_env = map;
+            state.borrow().save_config();
+            refresh();
+        });
+    }
+    defaults_group.add(&default_args_row);
+    defaults_group.add(&default_env_row);
+    defaults_group.add(&defaults_validation_row);
+
     let voice_group = adw::PreferencesGroup::new();
     voice_group.set_title("默认语音包");
     voice_group.set_description(Some("新游戏默认下载的语音包语言（可按游戏单独覆盖）"));
@@ -215,6 +282,7 @@ pub fn show_preferences_dialog(
 
     general_page.add(&dl_group);
     general_page.add(&behavior_group);
+    general_page.add(&defaults_group);
     general_page.add(&voice_group);
     dialog.add(&general_page);
 

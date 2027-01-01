@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod hyp_auto;
 pub mod module;
 pub mod paths;
+pub mod presets;
 pub mod proton;
 pub mod runner;
 
@@ -49,6 +50,7 @@ pub use module::{
     LaunchTarget, ProgressCallback, RemoteGameStatus, TaskContext,
 };
 pub use paths::LauncherPaths;
+pub use presets::{LaunchPreset, apply_launch_preset, builtin_launch_presets};
 pub use proton::{
     ProtonInstall, ProtonResolution, ProtonSource, default_proton_search_roots,
     download_latest_dwproton, find_latest_dwproton_asset, resolve_proton, scan_protons,
@@ -56,5 +58,6 @@ pub use proton::{
 pub use runner::{
     LaunchHook, LaunchRequest, LaunchSpec, RunningGame, RunningTool, WinecfgRequest,
     build_launch_spec, build_winecfg_spec, detect_gamemoderun, detect_umu_run,
-    format_command_preview, format_extra_env, parse_extra_env, spawn_game, spawn_winecfg,
+    format_command_preview, format_extra_env, parse_extra_env, parse_extra_env_with_warnings,
+    spawn_game, spawn_winecfg, validate_arg_syntax,
 };

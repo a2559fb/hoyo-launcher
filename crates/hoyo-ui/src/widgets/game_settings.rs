@@ -12,6 +12,7 @@ use hoyo_core::{
 };
 
 use crate::state::AppState;
+use crate::widgets::preferences::pick_folder;
 
 pub fn show_game_settings_dialog(
     parent: &adw::ApplicationWindow,
@@ -87,6 +88,9 @@ pub fn show_game_settings_dialog(
     // === 2. 启动参数与模块选项（仅显示未放在主界面的选项，保证单一入口） ===
     let launch_group = adw::PreferencesGroup::new();
     launch_group.set_title("启动参数与兼容覆盖");
+    launch_group.set_description(Some(
+        "附加参数按「全局默认 → 当前游戏」追加；环境变量按同名覆盖；包装命令会包裹 GameMode 与 umu-run。",
+    ));
 
     let dep_rows: Rc<RefCell<Vec<(String, gtk::Widget)>>> = Rc::new(RefCell::new(Vec::new()));
     let refresh_deps: Rc<dyn Fn()> = {
@@ -237,13 +241,136 @@ pub fn show_game_settings_dialog(
     }
     launch_group.add(&gpu_combo);
 
+    let wrapper_row = adw::EntryRow::builder()
+        .title("启动包装命令（可选）")
+        .text(&gs.launch_wrapper)
+        .build();
+    wrapper_row.set_tooltip_text(Some(
+        "例如：gamescope -f --；留空时直接执行 GameMode / umu-run，不影响 winecfg",
+    ));
+
+    let default_cwd_subtitle = "默认使用游戏模块指定的工作目录";
+    let cwd_subtitle = gs
+        .working_dir_override
+        .as_deref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| default_cwd_subtitle.to_string());
+    let cwd_row = adw::ActionRow::builder()
+        .title("启动工作目录（可选）")
+        .subtitle(&cwd_subtitle)
+        .build();
+    cwd_row.set_subtitle_lines(2);
+    let cwd_reset_btn = gtk::Button::with_label("重置");
+    cwd_reset_btn.add_css_class("flat");
+    cwd_reset_btn.set_valign(gtk::Align::Center);
+    cwd_reset_btn.set_tooltip_text(Some("恢复使用游戏模块默认工作目录"));
+    cwd_reset_btn.set_visible(gs.working_dir_override.is_some());
+    let cwd_pick_btn = gtk::Button::with_label("选择…");
+    cwd_pick_btn.set_valign(gtk::Align::Center);
+    {
+        let state = state.clone();
+        let key_c = key.clone();
+        let row_c = cwd_row.clone();
+        let reset_btn_c = cwd_reset_btn.clone();
+        let on_changed = on_changed.clone();
+        cwd_reset_btn.connect_clicked(move |_| {
+            {
+                let mut st = state.borrow_mut();
+                st.config.game_settings_mut(&key_c).working_dir_override = None;
+                st.save_config();
+            }
+            row_c.set_subtitle(default_cwd_subtitle);
+            reset_btn_c.set_visible(false);
+            on_changed();
+        });
+    }
+    {
+        let parent = parent.clone();
+        let state = state.clone();
+        let key_c = key.clone();
+        let row_c = cwd_row.clone();
+        let reset_btn_c = cwd_reset_btn.clone();
+        let on_changed = on_changed.clone();
+        cwd_pick_btn.connect_clicked(move |_| {
+            let state = state.clone();
+            let key_c = key_c.clone();
+            let row_c = row_c.clone();
+            let reset_btn_c = reset_btn_c.clone();
+            let on_changed = on_changed.clone();
+            pick_folder(&parent, "选择启动工作目录", move |path| {
+                {
+                    let mut st = state.borrow_mut();
+                    st.config.game_settings_mut(&key_c).working_dir_override = Some(path.clone());
+                    st.save_config();
+                }
+                row_c.set_subtitle(&path.display().to_string());
+                reset_btn_c.set_visible(true);
+                on_changed();
+            });
+        });
+    }
+    cwd_row.add_suffix(&cwd_reset_btn);
+    cwd_row.add_suffix(&cwd_pick_btn);
+
     let args_row = adw::EntryRow::builder()
         .title("附加启动参数")
         .text(&gs.extra_args)
         .build();
+    let env_text = hoyo_core::format_extra_env(&gs.extra_env);
+    let env_row = adw::EntryRow::builder()
+        .title("附加环境变量（KEY=VALUE 空格分隔）")
+        .text(&env_text)
+        .build();
+    let validation_row = adw::ActionRow::builder().title("输入检查").build();
+    validation_row.set_subtitle_lines(2);
+    validation_row.set_visible(false);
+
+    let refresh_validation: Rc<dyn Fn()> = {
+        let wrapper_row = wrapper_row.clone();
+        let args_row = args_row.clone();
+        let env_row = env_row.clone();
+        let validation_row = validation_row.clone();
+        Rc::new(move || {
+            let mut warnings = Vec::new();
+            for (label, text) in [
+                ("启动包装命令", wrapper_row.text().to_string()),
+                ("附加启动参数", args_row.text().to_string()),
+            ] {
+                if let Some(err) = hoyo_core::validate_arg_syntax(&text) {
+                    warnings.push(format!("{label}：{err}"));
+                }
+            }
+            let (_, env_warnings) =
+                hoyo_core::parse_extra_env_with_warnings(&env_row.text());
+            warnings.extend(env_warnings);
+            if warnings.is_empty() {
+                validation_row.set_visible(false);
+            } else {
+                validation_row.set_subtitle(&warnings.join("；"));
+                validation_row.set_visible(true);
+            }
+        })
+    };
+    refresh_validation();
+
     {
         let state = state.clone();
         let key_c = key.clone();
+        let refresh_validation = refresh_validation.clone();
+        wrapper_row.connect_changed(move |row| {
+            state
+                .borrow_mut()
+                .config
+                .game_settings_mut(&key_c)
+                .launch_wrapper = row.text().trim().to_string();
+            state.borrow().save_config();
+            refresh_validation();
+        });
+    }
+    {
+        let state = state.clone();
+        let key_c = key.clone();
+        let refresh_validation = refresh_validation.clone();
         args_row.connect_changed(move |row| {
             state
                 .borrow_mut()
@@ -251,30 +378,99 @@ pub fn show_game_settings_dialog(
                 .game_settings_mut(&key_c)
                 .extra_args = row.text().to_string();
             state.borrow().save_config();
+            refresh_validation();
         });
     }
-    launch_group.add(&args_row);
-
-    let env_text = hoyo_core::format_extra_env(&gs.extra_env);
-    let env_row = adw::EntryRow::builder()
-        .title("附加环境变量（KEY=VALUE 空格分隔）")
-        .text(&env_text)
-        .build();
     {
         let state = state.clone();
         let key_c = key.clone();
+        let refresh_validation = refresh_validation.clone();
         env_row.connect_changed(move |row| {
-            let map = hoyo_core::parse_extra_env(&row.text());
+            let (map, _) = hoyo_core::parse_extra_env_with_warnings(&row.text());
             state
                 .borrow_mut()
                 .config
                 .game_settings_mut(&key_c)
                 .extra_env = map;
             state.borrow().save_config();
+            refresh_validation();
         });
     }
+    launch_group.add(&wrapper_row);
+    launch_group.add(&cwd_row);
+    launch_group.add(&args_row);
     launch_group.add(&env_row);
+    launch_group.add(&validation_row);
     page.add(&launch_group);
+
+    // === 2.1 常用启动预设（仅此入口，便于合并到当前游戏） ===
+    let presets = hoyo_core::builtin_launch_presets();
+    if !presets.is_empty() {
+        let preset_group = adw::PreferencesGroup::new();
+        preset_group.set_title("常用启动预设");
+        preset_group.set_description(Some(
+            "应用后会合并到当前游戏的附加参数与环境变量：重复参数不重复追加，同名环境变量覆盖原值；不会影响其他游戏或全局默认值。",
+        ));
+        let labels: Vec<&str> = presets.iter().map(|p| p.title).collect();
+        let preset_combo = adw::ComboRow::builder()
+            .title("选择预设")
+            .subtitle(presets[0].summary)
+            .model(&gtk::StringList::new(&labels))
+            .build();
+        preset_combo.set_selected(0);
+        {
+            let presets = presets.clone();
+            preset_combo.connect_selected_notify(move |row| {
+                if let Some(preset) = presets.get(row.selected() as usize) {
+                    row.set_subtitle(preset.summary);
+                }
+            });
+        }
+        preset_group.add(&preset_combo);
+
+        let preset_apply_row = adw::ActionRow::builder()
+            .title("应用所选预设")
+            .subtitle("应用后可在上方继续修改，或手动移除单个环境变量")
+            .build();
+        let apply_btn = gtk::Button::with_label("应用");
+        apply_btn.set_valign(gtk::Align::Center);
+        {
+            let state = state.clone();
+            let key_c = key.clone();
+            let presets = presets.clone();
+            let preset_combo = preset_combo.clone();
+            let wrapper_row = wrapper_row.clone();
+            let args_row = args_row.clone();
+            let env_row = env_row.clone();
+            let refresh_validation = refresh_validation.clone();
+            let on_changed = on_changed.clone();
+            apply_btn.connect_clicked(move |_| {
+                let Some(preset) = presets.get(preset_combo.selected() as usize) else {
+                    return;
+                };
+                let (wrapper_text, args_text, env_text) = {
+                    let mut st = state.borrow_mut();
+                    let gs = st.config.game_settings_mut(&key_c);
+                    hoyo_core::apply_launch_preset(gs, preset);
+                    let texts = (
+                        gs.launch_wrapper.clone(),
+                        gs.extra_args.clone(),
+                        hoyo_core::format_extra_env(&gs.extra_env),
+                    );
+                    st.save_config();
+                    texts
+                };
+                wrapper_row.set_text(&wrapper_text);
+                args_row.set_text(&args_text);
+                env_row.set_text(&env_text);
+                refresh_validation();
+                on_changed();
+            });
+        }
+        preset_apply_row.add_suffix(&apply_btn);
+        preset_group.add(&preset_apply_row);
+        page.add(&preset_group);
+    }
 
     // === 3. 伴随工具（仅模块声明时渲染，如可选的 FPS 解锁器） ===
     for tool in module.companion_tools() {

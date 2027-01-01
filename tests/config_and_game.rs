@@ -1,8 +1,10 @@
 use hoyo_core::{
-    AppConfig, GameConfigIni, GameId, GameKey, GameRegistry, LaunchWindowBehavior, LauncherPaths,
-    PrefixMode, Region, StorageMode,
+    AppConfig, GameConfigIni, GameId, GameKey, GameRegistry, GameSettings, LaunchPreset,
+    LaunchWindowBehavior, LauncherPaths, PrefixMode, Region, StorageMode, apply_launch_preset,
+    builtin_launch_presets,
 };
 use hoyo_games::{GenshinModule, StarRailModule, ZzzModule};
+use std::path::PathBuf;
 use tempfile::tempdir;
 
 fn make_registry() -> GameRegistry {
@@ -203,10 +205,125 @@ fn legacy_config_omitting_new_fields_uses_defaults() {
     assert!(!loaded.close_on_launch);
     assert!(loaded.reopen_on_game_exit);
     assert!(loaded.visible_games.is_none());
+    assert!(loaded.default_extra_args.is_empty());
+    assert!(loaded.default_extra_env.is_empty());
     assert_eq!(
         loaded.launch_window_behavior(),
         LaunchWindowBehavior::KeepOpen
     );
+}
+
+#[test]
+fn global_and_game_launch_customization_roundtrip_and_legacy_defaults() {
+    let dir = tempdir().unwrap();
+    let paths = LauncherPaths::from_root(dir.path());
+    let mut cfg = AppConfig::default_with_paths(&paths);
+    cfg.default_extra_args = "-global-flag 'hello world'".into();
+    cfg.default_extra_env.insert("MANGOHUD".into(), "1".into());
+    cfg.default_extra_env.insert("WINEDEBUG".into(), "warn".into());
+    {
+        let gs = cfg.game_settings_mut(&GameKey::new("genshin"));
+        gs.launch_wrapper = "gamescope -f --".into();
+        gs.working_dir_override = Some(PathBuf::from("custom-workdir"));
+        gs.extra_args = "-game-flag".into();
+        gs.extra_env.insert("MANGOHUD".into(), "0".into());
+    }
+    cfg.save(&paths).unwrap();
+
+    let loaded = AppConfig::load(&paths).unwrap();
+    assert_eq!(loaded.default_extra_args, "-global-flag 'hello world'");
+    assert_eq!(
+        loaded.default_extra_env.get("MANGOHUD").map(String::as_str),
+        Some("1")
+    );
+    let gs = loaded.game_settings(&GameKey::new("genshin"));
+    assert_eq!(gs.launch_wrapper, "gamescope -f --");
+    assert_eq!(
+        gs.working_dir_override.as_deref(),
+        Some(std::path::Path::new("custom-workdir"))
+    );
+    assert_eq!(gs.extra_args, "-game-flag");
+    assert_eq!(gs.extra_env.get("MANGOHUD").map(String::as_str), Some("0"));
+
+    // 旧配置文件缺少新增字段时使用空默认值。
+    std::fs::write(
+        &paths.config_file,
+        "[games.genshin]\nextra_args = \"-old\"\n",
+    )
+    .unwrap();
+    let mut migrated = AppConfig::load(&paths).unwrap();
+    assert!(migrated.default_extra_args.is_empty());
+    assert!(migrated.default_extra_env.is_empty());
+    let legacy_gs = migrated.game_settings(&GameKey::new("genshin"));
+    assert_eq!(legacy_gs.extra_args, "-old");
+    assert!(legacy_gs.launch_wrapper.is_empty());
+    assert!(legacy_gs.working_dir_override.is_none());
+    // 修改后仍可正常保存并重新加载。
+    migrated.default_extra_args = "-new".into();
+    migrated.save(&paths).unwrap();
+    assert_eq!(AppConfig::load(&paths).unwrap().default_extra_args, "-new");
+}
+
+#[test]
+fn builtin_launch_presets_merge_without_clobbering_user_values() {
+    let presets = builtin_launch_presets();
+    for expected in [
+        "mangohud",
+        "dxvk_hud",
+        "proton_log",
+        "wayland",
+        "compat_troubleshoot",
+        "quiet_wine_logs",
+        "gamescope_fullscreen",
+    ] {
+        assert!(
+            presets.iter().any(|p| p.id == expected),
+            "缺少内置启动预设: {expected}"
+        );
+    }
+
+    let mut gs = GameSettings {
+        extra_args: "-screen-width 1920".into(),
+        ..GameSettings::default()
+    };
+    gs.extra_env.insert("MANGOHUD".into(), "0".into());
+    gs.extra_env.insert("KEEP_ME".into(), "yes".into());
+
+    let mangohud = presets.iter().find(|p| p.id == "mangohud").unwrap();
+    apply_launch_preset(&mut gs, mangohud);
+    assert_eq!(gs.extra_env.get("MANGOHUD").map(String::as_str), Some("1"));
+    assert_eq!(gs.extra_env.get("KEEP_ME").map(String::as_str), Some("yes"));
+    assert_eq!(gs.extra_args, "-screen-width 1920");
+
+    const TEST_ARGS: &[&str] = &["-dx11", "-screen-width"];
+    let test_preset = LaunchPreset {
+        id: "test_args",
+        title: "测试参数",
+        summary: "",
+        extra_args: TEST_ARGS,
+        extra_env: &[("PROTON_LOG", "1")],
+        launch_wrapper: None,
+    };
+    apply_launch_preset(&mut gs, &test_preset);
+    assert_eq!(gs.extra_args, "-screen-width 1920 -dx11");
+    assert_eq!(
+        gs.extra_env.get("PROTON_LOG").map(String::as_str),
+        Some("1")
+    );
+    // 重复应用不应重复追加参数或清空其他自定义值。
+    apply_launch_preset(&mut gs, &test_preset);
+    assert_eq!(gs.extra_args, "-screen-width 1920 -dx11");
+    assert_eq!(gs.extra_env.get("KEEP_ME").map(String::as_str), Some("yes"));
+
+    let gamescope = presets
+        .iter()
+        .find(|p| p.id == "gamescope_fullscreen")
+        .unwrap();
+    apply_launch_preset(&mut gs, gamescope);
+    assert_eq!(gs.launch_wrapper, "gamescope -f --");
+    // 其他预设不得清空已有包装命令。
+    apply_launch_preset(&mut gs, mangohud);
+    assert_eq!(gs.launch_wrapper, "gamescope -f --");
 }
 
 #[test]

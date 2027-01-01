@@ -68,6 +68,12 @@ pub struct AppConfig {
     pub close_on_launch: bool,
     pub reopen_on_game_exit: bool,
     pub default_voice_langs: Vec<String>,
+    /// 所有游戏默认追加的启动参数（位于模块参数之后、当前游戏附加参数之前）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_extra_args: String,
+    /// 所有游戏默认追加的环境变量；当前游戏的同名变量会覆盖此处。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_extra_env: BTreeMap<String, String>,
     /// 自定义主页展示的游戏键列表（有序）；`None` 时仅展示主动适配与自定义游戏。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_games: Option<Vec<GameKey>>,
@@ -88,6 +94,8 @@ impl AppConfig {
             close_on_launch: false,
             reopen_on_game_exit: true,
             default_voice_langs: vec!["zh-cn".to_string()],
+            default_extra_args: String::new(),
+            default_extra_env: BTreeMap::new(),
             visible_games: None,
             games: BTreeMap::new(),
         }
@@ -341,6 +349,12 @@ pub struct GameSettings {
     pub prefix_override: Option<PathBuf>,
     pub gamemode_override: Option<bool>,
     pub gpu_override: Option<GpuMode>,
+    /// 可选的启动包装命令（例如 `gamescope -f --`），会包裹 GameMode 与 umu-run。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub launch_wrapper: String,
+    /// 可选：覆盖游戏模块默认的启动工作目录（相对路径按游戏目录解析）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir_override: Option<PathBuf>,
     pub extra_args: String,
     pub extra_env: BTreeMap<String, String>,
     /// 兼容旧配置文件的迁移字段，加载后自动迁入 `options` 且不再写回。
@@ -369,6 +383,8 @@ impl GameSettings {
             prefix_override: None,
             gamemode_override: None,
             gpu_override: None,
+            launch_wrapper: String::new(),
+            working_dir_override: None,
             extra_args: String::new(),
             extra_env: BTreeMap::new(),
             zzz_dx12: None,
